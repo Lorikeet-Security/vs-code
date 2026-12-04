@@ -1360,16 +1360,30 @@ test('auth: loginSSO completes PKCE loopback flow, handles CSRF state mismatch, 
   };
 
   let simulateMode: 'success' | 'csrf' = 'success';
+  const csrfStatuses: number[] = [];
+  const csrfPages: string[] = [];
+  const csrfHeaders: string[] = [];
   origOpenExternal.openExternal = async (uri: vscodeTypes.Uri) => {
     const parsed = new URL(uri.toString());
     const redirectUri = parsed.searchParams.get('redirect_uri')!;
     const oauthState = parsed.searchParams.get('state')!;
-    const cbUrl =
-      simulateMode === 'success'
-        ? `${redirectUri}?code=lkac_test_code&state=${encodeURIComponent(oauthState)}`
-        : `${redirectUri}?code=lkac_test_code&state=wrong_state`;
-    // Fire callback asynchronously as browser would
-    void fetch(cbUrl).catch(() => undefined);
+    const good = `${redirectUri}?code=lkac_test_code&state=${encodeURIComponent(oauthState)}`;
+    if (simulateMode === 'success') {
+      void fetch(good).catch(() => undefined);
+    } else {
+      // A forged callback (wrong or missing state) is rejected with 400 and does
+      // not end the login; the genuine callback that follows still succeeds.
+      void (async () => {
+        const forged = await fetch(`${redirectUri}?code=lkac_forged&state=wrong_state`);
+        csrfStatuses.push(forged.status);
+        csrfPages.push(await forged.text());
+        const missing = await fetch(`${redirectUri}?error=%3Cscript%3Ealert(1)%3C%2Fscript%3E`);
+        csrfStatuses.push(missing.status);
+        csrfHeaders.push(missing.headers.get('content-security-policy') ?? '');
+        csrfPages.push(await missing.text());
+        await fetch(good);
+      })().catch(() => undefined);
+    }
     return true;
   };
 
@@ -1391,8 +1405,12 @@ test('auth: loginSSO completes PKCE loopback flow, handles CSRF state mismatch, 
     log,
     preferredPort: 0,
   });
-  assert.equal(csrfRes.success, false);
-  assert.match(csrfRes.error ?? '', /State mismatch/);
+  assert.equal(csrfRes.success, true);
+  assert.deepEqual(csrfStatuses, [400, 400]);
+  assert.match(csrfHeaders[0] ?? '', /default-src 'none'/);
+  for (const page of csrfPages) {
+    assert.ok(!page.includes('<script>'), 'callback page must not reflect markup');
+  }
 
   // Cancellation
   state.progressCancelNext = true;
@@ -1540,7 +1558,8 @@ test('auth: handles EADDRINUSE fallback, OAuth error param, missing code, and 40
     envMock.openExternal = async (uri: vscodeTypes.Uri) => {
       const parsed = new URL(uri.toString());
       const redirectUri = parsed.searchParams.get('redirect_uri')!;
-      void fetch(`${redirectUri}?error=access_denied&error_description=User%20denied`).catch(() => undefined);
+      const oauthState = parsed.searchParams.get('state')!;
+      void fetch(`${redirectUri}?error=access_denied&error_description=User%20denied&state=${encodeURIComponent(oauthState)}`).catch(() => undefined);
       return true;
     };
     const errRes = await loginSSO({
@@ -1550,7 +1569,7 @@ test('auth: handles EADDRINUSE fallback, OAuth error param, missing code, and 40
       preferredPort: 0,
     });
     assert.equal(errRes.success, false);
-    assert.equal(errRes.error, 'User denied');
+    assert.equal(errRes.error, 'Authorization server returned access_denied.');
 
     // 3. Missing code/token parameter
     envMock.openExternal = async (uri: vscodeTypes.Uri) => {

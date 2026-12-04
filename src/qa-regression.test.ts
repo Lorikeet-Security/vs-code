@@ -215,7 +215,6 @@ test('matchGlob escapes regex metacharacters and handles single-char wildcards',
 
 test(
   'renderAuthHtml HTML-escapes untrusted error messages to prevent reflected XSS',
-  { skip: 'Known security bug: src/pkce.ts renderAuthHtml interpolates message unescaped' },
   () => {
     const html = renderAuthHtml(false, '<script>alert(1)</script>');
     assert.ok(!html.includes('<script>alert(1)</script>'));

@@ -1,5 +1,7 @@
 import * as crypto from 'node:crypto';
 
+import { escapeHtml, makeNonce } from './html.ts';
+
 export const DEFAULT_SSO_PORT = 54321;
 export const OAUTH_CLIENT_ID = 'nXAJUzhrz6lh6MoWskBKVg';
 export const OAUTH_DEFAULT_SCOPE = 'findings:read kb:read compliance:read';
@@ -82,21 +84,61 @@ export async function exchangeOAuthCode(
 }
 
 /**
- * Renders an HTML page matching Lorikeet brand colors and styling.
+ * Constant-time string comparison. Both sides are hashed first so inputs of
+ * different lengths do not short-circuit (or throw) and leak timing.
  */
-export function renderAuthHtml(success: boolean, message: string): string {
+export function safeEqual(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(ha, hb) && a.length === b.length;
+}
+
+export interface AuthPage {
+  headers: Record<string, string>;
+  body: string;
+}
+
+/**
+ * Build the local callback page plus the headers that lock it down.
+ *
+ * The page carries no script at all; the only inline style is allowed by a
+ * per-response nonce, and everything interpolated into the markup is escaped.
+ */
+export function renderAuthPage(success: boolean, message: string): AuthPage {
+  const nonce = makeNonce();
+  return {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy':
+        `default-src 'none'; style-src 'nonce-${nonce}'; img-src 'none'; ` +
+        `base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
+      Connection: 'close',
+    },
+    body: renderAuthHtml(success, message, nonce),
+  };
+}
+
+/**
+ * Renders an HTML page matching Lorikeet brand colors and styling.
+ * `message` is always HTML-escaped.
+ */
+export function renderAuthHtml(success: boolean, message: string, nonce?: string): string {
   const title = success ? 'Authentication Successful' : 'Authentication Failed';
   const color = success ? '#34d399' : '#f87171';
   const badgeColor = success ? '#ba5663' : '#ef4444';
   const badgeText = success ? 'Lorikeet Talon Connected' : 'Error';
-
+  const nonceAttr = nonce ? ` nonce="${escapeHtml(nonce)}"` : '';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${title} | Lorikeet Security</title>
-  <style>
+  <style${nonceAttr}>
     :root {
       --bg: #0a1628;
       --card: #142b49;
@@ -177,7 +219,7 @@ export function renderAuthHtml(success: boolean, message: string): string {
       LORIKEET SECURITY
     </div>
     <h1>${title}</h1>
-    <p>${message}</p>
+    <p>${escapeHtml(message)}</p>
     <div class="badge">${badgeText}</div>
   </div>
 </body>

@@ -9,7 +9,8 @@ import {
   OAUTH_AUTH_PATH,
   generatePKCE,
   generateRandomHex,
-  renderAuthHtml,
+  renderAuthPage,
+  safeEqual,
   exchangeOAuthCode,
 } from './pkce.ts';
 
@@ -98,37 +99,44 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
               return;
             }
 
-            const incomingState = reqUrl.searchParams.get('state');
-            const code = reqUrl.searchParams.get('code');
-            const token = reqUrl.searchParams.get('token') || reqUrl.searchParams.get('access_token');
-            const ssoToken = reqUrl.searchParams.get('sso_token');
-            const authError = reqUrl.searchParams.get('error_description') || reqUrl.searchParams.get('error');
+            const send = (status: number, success: boolean, message: string) => {
+              const page = renderAuthPage(success, message);
+              res.writeHead(status, page.headers);
+              res.end(page.body);
+            };
 
-            if (authError) {
-              res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-              res.end(renderAuthHtml(false, `Authentication failed: ${authError}`));
-              finish({ success: false, error: authError });
+            // Validate state before looking at anything else in the query: a
+            // request without the exact state this login generated did not come
+            // from our authorization redirect, so it is answered with a fixed
+            // page and otherwise ignored.
+            const incomingState = reqUrl.searchParams.get('state');
+            if (!incomingState || !safeEqual(incomingState, state)) {
+              log?.warn('Ignored OAuth callback with a missing or mismatched state parameter.');
+              send(400, false, 'This sign-in link is invalid or has expired. Start the sign-in again from VS Code.');
               return;
             }
 
-            if (incomingState !== state) {
-              res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-              res.end(renderAuthHtml(false, 'CSRF verification failed: state mismatch.'));
-              finish({ success: false, error: 'State mismatch (possible CSRF attempt)' });
+            const code = reqUrl.searchParams.get('code');
+            const token = reqUrl.searchParams.get('token') || reqUrl.searchParams.get('access_token');
+            const ssoToken = reqUrl.searchParams.get('sso_token');
+            const authError = reqUrl.searchParams.get('error');
+
+            if (authError) {
+              send(400, false, 'Sign-in was denied or failed. Return to VS Code for details.');
+              const code = /^[a-z_]{1,64}$/.test(authError) ? authError : 'authorization_error';
+              finish({ success: false, error: `Authorization server returned ${code}.` });
               return;
             }
 
             const rawAuth = code || token || ssoToken;
             if (!rawAuth) {
-              res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-              res.end(renderAuthHtml(false, 'Missing authorization code or token parameter.'));
+              send(400, false, 'Missing authorization code.');
               finish({ success: false, error: 'No authorization credentials returned from SSO' });
               return;
             }
 
             // Render success page to the browser
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end(renderAuthHtml(true, 'Authentication successful! You can close this window and return to VS Code.'));
+            send(200, true, 'Authentication successful! You can close this window and return to VS Code.');
 
             progress.report({ message: 'Exchanging authorization code for access token...' });
 
@@ -171,8 +179,9 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
             const msg = err instanceof Error ? err.message : String(err);
             log?.error(`Error handling OAuth loopback: ${msg}`);
             try {
-              res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-              res.end(renderAuthHtml(false, `Internal error: ${msg}`));
+              const page = renderAuthPage(false, 'Sign-in failed. Return to VS Code for details.');
+              res.writeHead(500, page.headers);
+              res.end(page.body);
             } catch {
               // Ignore write failure
             }
