@@ -6,6 +6,79 @@ All notable changes to this extension are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-04
+
+Fixes the issues from the 2026-12-03 QA review (GitHub issues #1 to #18) and adds
+batch scanning of changed files and Explorer selections.
+
+### Security
+- Hardened the SSO sign-in callback page: every value is escaped, the page is served
+  with a strict Content-Security-Policy, and a callback that does not carry the
+  sign-in's own state is ignored.
+- SSO sign-in no longer stores anything when the code exchange fails; it used to keep
+  the one-time authorization code as if it were an access token (#1).
+- Automatic reviews are paused in untrusted workspaces, and batch scans there ask first (#17).
+
+### Added
+- **Scan Uncommitted Changes** reviews the files Git reports as staged, modified, or
+  untracked (#17).
+- **Scan with Lory** in the Explorer context menu, for files and folders (#17).
+- Explain Finding opens one panel with Apply Fix, Preview Diff, Ignore, and Mark as False
+  Positive buttons. It replaces the untitled Markdown document and preview tab (#16).
+- A finding-count badge on the Activity Bar, welcome content in empty views, a
+  **Get started with Lory** walkthrough, and a monochrome Activity Bar icon (#14).
+- `.loryignore` supports `!` negation, and bare names also match directories, as in
+  `.gitignore` (#18).
+- Regression tests for every issue above. The VS Code-dependent modules run against an
+  in-process mock of the VS Code API (#13).
+
+### Changed
+- SSO sessions renew themselves: Lory keeps the refresh token and renews the one-hour
+  access token before it expires, or after a 401, instead of failing an hour after
+  sign-in (#2).
+- Manually entered tokens are checked with the server before they are saved. The Account
+  view shows the email, organization, and plan the server reports, and no longer fills
+  in placeholder values (#15).
+- **Report False Positive** is now **Mark as False Positive**. Lorikeet has no endpoint
+  for these reports yet, so it no longer opens a page that ignored the report and then
+  thanked you. It adds a `lory-ignore` comment recording your reason, and *Copy Details*
+  copies a plain-text summary (no code) for anyone who wants to pass it on (#3).
+- Settings, `.loryignore`, and `.lorikeet.json` changes apply immediately to every file
+  with findings, without a reload. Each workspace folder uses only its own policy files.
+  Quick fixes work for languages added after startup (#9).
+
+### Fixed
+- Closing a file, or VS Code closing one a workspace scan opened, no longer removes its
+  findings or marks it Clean (#4).
+- Workspace scans stop when the token is rejected and back off when rate limited.
+  Binaries are skipped before they are opened. Counts reflect what is actually shown,
+  and a scan with failures is never reported as clean. Failed files show as
+  **Scan failed** (#5).
+- Apply Fix finds the reviewed code where it is now, and refuses (asking for a rescan)
+  if that code was edited, instead of overwriting whatever sits at the old line
+  numbers. Diff previews are released however the prompt is dismissed (#6).
+- A review that times out or drops mid-stream reports a proper error and puts back the
+  findings shown before it, rather than leaving a partial list (#7).
+- Files over the server's 64 KB limit are skipped locally with a clear message, and a
+  selection inside a large file can be scanned (#8).
+- The status bar follows the active file. It shows when consent or a token is missing,
+  and never another file's count (#10).
+- The Apply Fix quick fix no longer opens an empty Output panel. Findings follow edits,
+  and an inserted `lory-ignore` takes effect immediately in every `lory.scanOn` mode (#11).
+- README: removed the anonymous-scanning claims, documented `lory.timeoutMs`, and listed
+  every test module (#12).
+- Smaller fixes (#18):
+  - The SSO loopback server closes keep-alive connections.
+  - Abort listeners are released when a request settles.
+  - The token-changed event fires once per change.
+  - The last bytes of a stream are decoded.
+  - `lory-ignore-file` past line 20 no longer silences the next line.
+  - Code fences in tooltips survive backticks in a fix.
+  - Findings sort by file, then line.
+  - Tree views release their listeners.
+  - Links follow `lory.baseUrl`.
+  - Commands invoked without a target explain what they need.
+
 ## [1.1.0] - 2026-10-28
 
 Major enterprise feature release closing benchmark capabilities against commercial AppSec extensions.

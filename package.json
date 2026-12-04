@@ -2,7 +2,7 @@
   "name": "lory",
   "displayName": "Lory",
   "description": "Lorikeet Security's real-time AI security analyst detects vulnerabilities as you write code. Requires an active Lorikeet Security subscription or API token.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "publisher": "LorikeetSecurity",
   "license": "MIT",
   "icon": "images/icon.png",
