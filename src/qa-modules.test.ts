@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { register } from 'node:module';
 import { after, before, beforeEach, test } from 'node:test';
@@ -143,7 +144,9 @@ export class TreeItem {
 export const ConfigurationTarget = { Global: 1, Workspace: 2, WorkspaceFolder: 3 };
 export const ProgressLocation = { Notification: 15 };
 export const StatusBarAlignment = { Left: 1, Right: 2 };
-export const ViewColumn = { Active: -1, Beside: -2 };
+export const ViewColumn = { Active: -1, Beside: -2, One: 1 };
+export const FileType = { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 };
+export class RelativePattern { constructor(base, pattern) { this.base = base; this.pattern = pattern; } }
 
 export class CancellationTokenSource {
   constructor() {
@@ -175,6 +178,7 @@ export const workspace = delegate('workspace');
 export const commands = delegate('commands');
 export const languages = delegate('languages');
 export const env = delegate('env');
+export const extensions = delegate('extensions');
 `;
 
 const projectPkgUrl = pathToFileURL(process.cwd() + '/package.json').href;
@@ -277,6 +281,16 @@ interface MockState {
   appliedEdits: unknown[];
   shownDocs: unknown[];
   logChannels: MockLogChannel[];
+  treeViews: Map<string, { badge?: { value: number; tooltip: string } | undefined }>;
+  webviewPanels: Array<{
+    title: string;
+    webview: { html: string; fire(message: unknown): void };
+    disposed: boolean;
+  }>;
+  isTrusted: boolean;
+  clipboard: string[];
+  dirs: Set<string>;
+  gitChanges: vscodeTypes.Uri[] | undefined;
   events: {
     didChangeTextDocument: unknown;
     didSaveTextDocument: unknown;
@@ -301,6 +315,27 @@ function makeEmitter<T>() {
     },
     dispose() {
       listeners.clear();
+    },
+  };
+}
+
+/**
+ * A FindingTracker that trusts the finding's own line numbers (no snapshot),
+ * records dismissals, and can be told the code moved.
+ */
+function mockTracker(opts: { stale?: boolean } = {}) {
+  const dismissed: Array<{ uri: string; title: string }> = [];
+  return {
+    dismissed,
+    locate(document: vscodeTypes.TextDocument, finding: { line: number; end_line?: number }) {
+      if (opts.stale) return null;
+      const startLine = finding.line - 1;
+      const endLine = (finding.end_line ?? finding.line) - 1;
+      if (startLine < 0 || endLine >= document.lineCount) return null;
+      return { startLine, endLine };
+    },
+    dismiss(uri: vscodeTypes.Uri, finding: { title: string }) {
+      dismissed.push({ uri: uri.toString(), title: finding.title });
     },
   };
 }
@@ -448,6 +483,12 @@ function resetVscodeMock(): void {
     appliedEdits: [],
     shownDocs: [],
     logChannels: [],
+    treeViews: new Map(),
+    webviewPanels: [],
+    isTrusted: true,
+    clipboard: [],
+    dirs: new Set(),
+    gitChanges: undefined,
     events: {
       didChangeTextDocument: onDidChangeTextDocument,
       didSaveTextDocument: onDidSaveTextDocument,
@@ -513,6 +554,37 @@ function resetVscodeMock(): void {
         state.statusBarItems.push(item);
         return item;
       },
+      createTreeView: (id: string, opts: { treeDataProvider: vscodeTypes.TreeDataProvider<unknown> }) => {
+        state.treeProviders.set(id, opts.treeDataProvider);
+        const view: { badge?: { value: number; tooltip: string } | undefined; dispose(): void } = {
+          badge: undefined,
+          dispose: () => { state.treeProviders.delete(id); },
+        };
+        state.treeViews.set(id, view);
+        return view;
+      },
+      createWebviewPanel: (_type: string, title: string) => {
+        const messages = makeEmitter<unknown>();
+        const disposed = makeEmitter<void>();
+        const panel = {
+          title,
+          disposed: false,
+          webview: {
+            html: '',
+            cspSource: 'vscode-webview://test',
+            onDidReceiveMessage: messages.event,
+            fire: (m: unknown) => messages.fire(m),
+          },
+          onDidDispose: disposed.event,
+          reveal: () => {},
+          dispose: () => {
+            panel.disposed = true;
+            disposed.fire(undefined);
+          },
+        };
+        state.webviewPanels.push(panel);
+        return panel;
+      },
       registerTreeDataProvider: (id: string, provider: vscodeTypes.TreeDataProvider<unknown>) => {
         state.treeProviders.set(id, provider);
         return new vscodeApi.Disposable(() => state.treeProviders.delete(id));
@@ -564,11 +636,26 @@ function resetVscodeMock(): void {
           },
         };
       },
+      get isTrusted() {
+        return state.isTrusted;
+      },
+      onDidGrantWorkspaceTrust: makeEmitter<void>().event,
       fs: {
         readFile: async (uri: vscodeTypes.Uri) => {
           const data = state.fsFiles.get(uri.toString());
           if (!data) throw new Error('ENOENT: ' + uri.toString());
           return data;
+        },
+        stat: async (uri: vscodeTypes.Uri) => {
+          const key = uri.toString();
+          if (state.dirs.has(key)) return { type: 2, size: 0, ctime: 0, mtime: 0 };
+          const doc = state.documents.get(key);
+          const data = state.fsFiles.get(key);
+          if (doc) return { type: 1, size: Buffer.byteLength(doc.getText()), ctime: 0, mtime: 0 };
+          if (data) return { type: 1, size: data.byteLength, ctime: 0, mtime: 0 };
+          // Files only listed by findFiles (binaries in these tests) exist but are unreadable.
+          if (state.findFilesResult.some((u) => u.toString() === key)) return { type: 1, size: 10, ctime: 0, mtime: 0 };
+          throw new Error('ENOENT: ' + key);
         },
       },
       createFileSystemWatcher: () => {
@@ -648,6 +735,18 @@ function resetVscodeMock(): void {
       openExternal: async (uri: vscodeTypes.Uri) => {
         state.externalUrls.push(uri.toString());
         return true;
+      },
+      clipboard: {
+        writeText: async (text: string) => { state.clipboard.push(text); },
+        readText: async () => state.clipboard.at(-1) ?? '',
+      },
+    },
+    extensions: {
+      getExtension: (id: string) => {
+        if (id !== 'vscode.git' || !state.gitChanges) return undefined;
+        const changes = state.gitChanges.map((uri) => ({ uri }));
+        const api = { repositories: [{ state: { workingTreeChanges: changes, indexChanges: [], untrackedChanges: [] } }] };
+        return { isActive: true, exports: { getAPI: () => api }, activate: async () => ({ getAPI: () => api }) };
       },
     },
   };
@@ -920,10 +1019,14 @@ test('token: TokenStore reads, prompts, validates, sets, clears, and reacts to e
   await store.prompt();
   assert.ok(state.messages.some((m) => m.level === 'validate' && m.msg.includes('lkmcp_')));
 
+  // No server wired in, so the token cannot be verified: the user is asked
+  // whether to save it anyway, and no placeholder account details are invented.
   state.inputQueue.push('lkmcp_valid_12345678');
+  state.warnQueue.push('Save Anyway');
   assert.equal(await store.prompt(), true);
   assert.equal(store.current(), 'lkmcp_valid_12345678');
-  assert.equal(store.getAccountInfo()?.tier, 'manual');
+  assert.equal(store.getAccountInfo()?.authMethod, 'token');
+  assert.equal(store.getAccountInfo()?.tier, undefined);
 
   // External secret update (initialise's onDidChange callback awaits this.read())
   await mem.secrets.store('lory.accessToken', '  lkmcp_external_9999  ');
@@ -1015,7 +1118,8 @@ test('policyStore: loads per-folder policies and reloads on file watcher events'
   const fileUri = vscodeApi.Uri.file('/repo/src/a.ts');
   assert.deepEqual(store.getIgnorePatterns(fileUri), ['**/generated/**']);
   assert.equal(store.getJsonConfig(fileUri).minimumSeverity, 'medium');
-  assert.deepEqual(store.getJsonConfig(undefined), {});
+  // Unscoped lookups resolve to the only folder in a single-root workspace.
+  assert.equal(store.getJsonConfig(undefined).minimumSeverity, 'medium');
   assert.deepEqual(store.getJsonConfig(vscodeApi.Uri.file('/outside/a.ts')), {});
 
   // Mutate and trigger watcher
@@ -1076,8 +1180,9 @@ test('diff: LoryDiffProvider, generateFixedContent, previewFindingFix, applyFixT
     fix: 'const safe = JSON.parse(x);\n',
   };
 
+  const at = { startLine: 1, endLine: 1 };
   assert.equal(
-    generateFixedContent(doc, finding),
+    generateFixedContent(doc, finding, at),
     'line1\nconst safe = JSON.parse(x);\nline3'
   );
   const noFixFinding = {
@@ -1087,29 +1192,50 @@ test('diff: LoryDiffProvider, generateFixedContent, previewFindingFix, applyFixT
     severity: 'critical' as const,
     confidence: 'high' as const,
   };
-  assert.equal(generateFixedContent(doc, noFixFinding), null);
-  assert.equal(generateFixedContent(doc, { ...finding, line: 99 }), null);
+  assert.equal(generateFixedContent(doc, noFixFinding, at), null);
+  assert.equal(generateFixedContent(doc, finding, { startLine: 98, endLine: 98 }), null);
 
-  // Preview and Apply Fix
+  // Preview and Apply Fix: applied at the located lines, finding dismissed,
+  // and the preview released.
+  const tracker = mockTracker();
   state.infoQueue.push('Apply Fix');
-  await previewFindingFix(doc, finding, provider);
+  await previewFindingFix(doc, finding, provider, tracker);
   assert.ok(state.executedCommands.some((c) => c.id === 'vscode.diff'));
   assert.equal(state.appliedEdits.length, 1);
+  assert.equal(tracker.dismissed.length, 1);
+  assert.equal(provider.size, 0);
 
-  // Report false positive
+  // Keep Original also releases the preview (#6: it used to leak).
+  state.infoQueue.push('Keep Original');
+  await previewFindingFix(doc, finding, provider, tracker);
+  assert.equal(state.appliedEdits.length, 1);
+  assert.equal(provider.size, 0);
+
+  // Stale code: nothing is applied and the user is told to rescan.
+  const stale = mockTracker({ stale: true });
+  assert.equal(await applyFixToDocument(doc, finding, stale), false);
+  assert.equal(state.appliedEdits.length, 1);
+  assert.ok(state.messages.some((m) => /changed since Lory reviewed it/.test(m.msg)));
+
+  // Mark as false positive (#3): a local lory-ignore comment with the reason,
+  // no external URL, and no claim that anything was reported.
   state.inputQueue.push('Validated by schema');
-  await reportFalsePositive(doc, finding, 'https://lorikeetsecurity.com/');
-  assert.equal(state.externalUrls.length, 1);
-  assert.match(state.externalUrls[0] ?? '', /action=report_fp/);
-  assert.match(state.externalUrls[0] ?? '', /Validated%20by%20schema/);
+  assert.equal(await reportFalsePositive(doc, finding, tracker), true);
+  assert.equal(state.externalUrls.length, 0);
+  const fpEdit = state.appliedEdits.at(-1) as { ops: Array<{ type: string; newText: string }> };
+  assert.equal(fpEdit.ops[0]?.type, 'insert');
+  assert.match(fpEdit.ops[0]?.newText ?? '', /^\/\/ lory-ignore false positive: Code Injection \(Validated by schema\)\n$/);
+  assert.ok(state.messages.some((m) => /does not send false-positive reports/.test(m.msg)));
+  assert.ok(!state.messages.some((m) => /Thank you|Reported false positive/.test(m.msg)));
 
-  // Cancelled false positive
+  // Cancelled false positive changes nothing.
+  const editsBefore = state.appliedEdits.length;
   state.inputQueue.push(undefined);
-  await reportFalsePositive(doc, finding, 'https://lorikeetsecurity.com');
-  assert.equal(state.externalUrls.length, 1);
+  assert.equal(await reportFalsePositive(doc, finding, tracker), false);
+  assert.equal(state.appliedEdits.length, editsBefore);
 
   // Explicit applyFixToDocument invalid line
-  assert.equal(await applyFixToDocument(doc, { ...finding, line: 99 }), false);
+  assert.equal(await applyFixToDocument(doc, { ...finding, line: 99 }, tracker), false);
 
   provider.setPreview(vscodeApi.Uri.from({ scheme: FIX_SCHEME, path: '/x' }), 'hello');
   assert.equal(provider.provideTextDocumentContent(vscodeApi.Uri.from({ scheme: FIX_SCHEME, path: '/x' })), 'hello');
@@ -1259,10 +1385,9 @@ test('analyzer & treeview: full scan lifecycle, caching, streaming, error latch,
   analyzer.rerender(doc);
   analyzer.clear(doc);
   assert.equal(analyzer.findingsFor(doc).length, 0);
-  const emptyGroups = await findingsTree.getChildren();
-  assert.equal(emptyGroups[0]?.label, 'No open security findings');
-  const emptyAssets = await assetsTree.getChildren();
-  assert.equal(emptyAssets[0]?.label, 'No files scanned yet');
+  // Empty views return no items so the package.json welcome content shows.
+  assert.deepEqual(await findingsTree.getChildren(), []);
+  assert.deepEqual(await assetsTree.getChildren(), []);
 
   analyzer.dispose();
   tokens.dispose();
@@ -1440,6 +1565,8 @@ test('extension: activate registers all 19 commands, 3 tree views, providers, an
     extension: { packageJSON: { version: '1.1.0' } },
   } as unknown as vscodeTypes.ExtensionContext;
 
+  // Never let the suite reach the real platform.
+  state.configValues['baseUrl'] = `http://127.0.0.1:${apiPort}`;
   await activate(context);
 
   const expectedCommands = [
@@ -1497,7 +1624,10 @@ test('extension: activate registers all 19 commands, 3 tree views, providers, an
     severity: 'low',
     confidence: 'high',
   });
-  assert.ok(state.executedCommands.some((c) => c.id === 'markdown.showPreview'));
+  // One webview panel, not an untitled Markdown document plus a preview tab.
+  assert.ok(!state.executedCommands.some((c) => c.id === 'markdown.showPreview'));
+  assert.equal(state.webviewPanels.length, 1);
+  assert.match(state.webviewPanels[0]!.webview.html, /<h1>Test<\/h1>/);
 
   await vscodeApi.commands.executeCommand('lory.clearAll');
 
@@ -1593,9 +1723,7 @@ test('auth: handles EADDRINUSE fallback, OAuth error param, missing code, and 40
   }
 });
 
-test('auth (regression, skipped): failed token exchange must not persist auth code as accessToken', {
-  skip: 'Known bug: src/auth.ts saves authorization code as accessToken when exchangeOAuthCode returns null',
-}, async () => {
+test('auth (regression #1): failed token exchange must not persist auth code as accessToken', async () => {
   const mem = createMemorySecrets();
   const tokens = new TokenStore(mem.secrets);
   await tokens.initialise();
@@ -1761,9 +1889,9 @@ test('actions, diff, treeview: remaining branches (no-fix, vue/yaml comments, Ke
 
   // Diff Keep Original + no-fix toast
   const diffProv = new LoryDiffProvider();
-  await previewFindingFix(vueDoc, noFixFinding, diffProv);
+  await previewFindingFix(vueDoc, noFixFinding, diffProv, mockTracker());
   state.infoQueue.push('Keep Original');
-  await previewFindingFix(vueDoc, { ...noFixFinding, fix: 'safe' }, diffProv);
+  await previewFindingFix(vueDoc, { ...noFixFinding, fix: 'safe' }, diffProv, mockTracker());
   assert.equal(state.appliedEdits.length, 0);
   diffProv.dispose();
 
@@ -1774,14 +1902,15 @@ test('actions, diff, treeview: remaining branches (no-fix, vue/yaml comments, Ke
   await tokens.setToken('lkmcp_no_account_info_token');
   const accountTree = new LoryAccountTreeProvider(tokens);
   const items = await accountTree.getChildren();
-  assert.equal(items[1]?.description, 'Authenticated Subscriber');
-  assert.equal(items[2]?.description, 'Lorikeet Workspace');
-  assert.equal(items[3]?.description, 'Enterprise / Pro');
+  // No invented account details (#15): unknown is said plainly.
+  assert.equal(items[1]?.description, 'Unknown (run Lory: Refresh)');
+  assert.equal(items[2]?.description, 'Unknown (run Lory: Refresh)');
+  assert.equal(items[3]?.description, 'Not reported');
   accountTree.refresh();
 
   const a1 = new AssetTreeItem(vscodeApi.Uri.file('/repo/clean.ts'), 0);
   const a2 = new AssetTreeItem(vscodeApi.Uri.file('/repo/vuln.ts'), 2);
-  assert.equal(a1.description, '✓ Clean');
+  assert.equal(a1.description, 'Clean');
   assert.equal(a2.description, '2 finding(s)');
   const fItem = new FindingTreeItem(vscodeApi.Uri.file('/repo/vuln.ts'), { finding: noFixFinding, range });
   assert.equal(fItem.contextValue, 'loryFinding');
@@ -1819,6 +1948,8 @@ test('extension: handles editor events, config changes, tree-item commands, and 
     }),
   });
 
+  // Never let the suite reach the real platform.
+  state.configValues['baseUrl'] = `http://127.0.0.1:${apiPort}`;
   await activate(context);
 
   // Run active-editor scanFile, scanSelection, clearFile
@@ -1834,7 +1965,10 @@ test('extension: handles editor events, config changes, tree-item commands, and 
     didChangeConfiguration: { fire: (e: unknown) => void };
   };
   evts.didChangeTextDocument.fire({ document: doc, contentChanges: [] });
-  evts.didChangeTextDocument.fire({ document: doc, contentChanges: [{ text: 'x' }] });
+  evts.didChangeTextDocument.fire({
+    document: doc,
+    contentChanges: [{ range: new vscodeApi.Range(new vscodeApi.Position(0, 0), new vscodeApi.Position(0, 0)), text: 'x' }],
+  });
   evts.didSaveTextDocument.fire(doc);
   evts.didChangeActiveTextEditor.fire(state.activeTextEditor);
   evts.didChangeConfiguration.fire({ affectsConfiguration: (s: string) => s === 'editor' });
@@ -1870,7 +2004,7 @@ test('client & sse & policy: additional protocol and parser edge cases', async (
 
   // Policy leading+trailing slash and bare file
   const { parseLoryIgnore } = await import('./policy.ts');
-  assert.deepEqual(parseLoryIgnore('/dist/\nsecret.txt\n'), ['dist/**', '**/secret.txt']);
+  assert.deepEqual(parseLoryIgnore('/dist/\nsecret.txt\n'), ['dist/**', '**/secret.txt', '**/secret.txt/**']);
 
   // Client HTTP 404 protocol error & JSON success:false without error field
   mockApiHandler = () => ({ status: 404, body: 'Not found' });
@@ -2004,9 +2138,9 @@ test('remaining branch coverage: severities, actions languages, analyzer/workspa
 
   // 4. Diff unanchorable line + reportFalsePositive without cwe
   const diffProv = new LoryDiffProvider();
-  await previewFindingFix(d1, { line: 99, severity: 'high', title: 'Bad', detail: '', confidence: 'high', fix: 'x' }, diffProv);
+  await previewFindingFix(d1, { line: 99, severity: 'high', title: 'Bad', detail: '', confidence: 'high', fix: 'x' }, diffProv, mockTracker());
   state.inputQueue.push('');
-  await reportFalsePositive(d1, { line: 1, severity: 'low', title: 'NoCWE', detail: '', confidence: 'high' }, 'https://lorikeetsecurity.com');
+  await reportFalsePositive(d1, { line: 1, severity: 'low', title: 'NoCWE', detail: '', confidence: 'high' }, mockTracker());
   diffProv.dispose();
 
   // 5. WorkspaceScanner clean scan, binary openTextDocument throw, and Set Access Token prompt
@@ -2014,11 +2148,12 @@ test('remaining branch coverage: severities, actions languages, analyzer/workspa
   const binUri = vscodeApi.Uri.file('/repo/image.png');
   state.findFilesResult = [u1, binUri];
   state.documents.set(u1.toString(), d1);
-  // binUri intentionally not in state.documents -> openTextDocument throws
+  // binUri has a binary extension: skipped before opening, not a review failure (#5).
   mockApiHandler = () => ({ body: JSON.stringify({ success: true, findings: [], summary: 'clean' }) });
   const cleanSummary = await scanner.scanWorkspace();
   assert.equal(cleanSummary?.filesScanned, 1);
-  assert.equal(cleanSummary?.errors, 1);
+  assert.equal(cleanSummary?.errors, 0);
+  assert.equal(cleanSummary?.totalFiles, 1);
 
   await tokens.clear();
   state.infoQueue.push('Set Access Token');
@@ -2054,4 +2189,371 @@ test('remaining branch coverage: severities, actions languages, analyzer/workspa
   deactivate();
   analyzer.dispose();
   tokens.dispose();
+});
+
+// ── 2026-12-03 QA issues: regression tests (#13) ────────────────────────────
+// Issue numbers refer to Lorikeet-Security/vs-code. Pure-module coverage for
+// the same issues lives in qa-fixes.test.ts.
+
+async function readyAnalyzer() {
+  const mem = createMemorySecrets();
+  const tokens = new TokenStore(mem.secrets);
+  await tokens.initialise();
+  await tokens.setToken('lkmcp_regression_token_1');
+  const consent = new ConsentGate(createMemoryMemento());
+  state.infoQueue.push('Review my code');
+  await consent.ensure(false);
+  const log = vscodeApi.window.createOutputChannel('Lory', { log: true });
+  const client = new LoryClient({
+    baseUrl: `http://127.0.0.1:${apiPort}`,
+    timeoutMs: 5000,
+    userAgent: 'lory-test',
+    token: tokens.current(),
+  });
+  const analyzer = new Analyzer(client, consent, tokens, log);
+  return { tokens, consent, client, analyzer, log: log as unknown as vscodeTypes.LogOutputChannel };
+}
+
+const evalFinding = {
+  line: 2,
+  title: 'Eval of user input',
+  detail: 'd',
+  severity: 'high',
+  confidence: 'high',
+  fix: 'safe(x);',
+};
+
+function changeEvent(document: vscodeTypes.TextDocument, line: number, text: string, endLine = line) {
+  return {
+    document,
+    reason: undefined,
+    contentChanges: [
+      {
+        range: new vscodeApi.Range(new vscodeApi.Position(line, 0), new vscodeApi.Position(endLine, 0)),
+        rangeOffset: 0,
+        rangeLength: 0,
+        text,
+      },
+    ],
+  } as unknown as vscodeTypes.TextDocumentChangeEvent;
+}
+
+test('#4 closing a file keeps its findings; closing an untitled buffer drops them', async () => {
+  const { analyzer, tokens } = await readyAnalyzer();
+  mockApiHandler = () => ({ body: JSON.stringify({ success: true, findings: [evalFinding], summary: '' }) });
+  const uri = vscodeApi.Uri.file('/repo/src/closed.ts');
+  const doc = createMockDoc(uri, 'const a = 1;\neval(x);\n');
+  await analyzer.scan({ document: doc, explicit: true });
+  assert.equal(analyzer.findingsFor(doc).length, 1);
+
+  analyzer.forget(doc);
+  assert.equal(analyzer.getAllFindings().get(uri.toString())?.length, 1);
+  assert.ok(analyzer.getScannedFiles().includes(uri.toString()));
+
+  const untitled = createMockDoc(vscodeApi.Uri.from({ scheme: 'untitled', path: '/Untitled-1' }), 'x;\neval(x);\n');
+  await analyzer.scan({ document: untitled, explicit: true });
+  assert.equal(analyzer.findingsFor(untitled).length, 1);
+  analyzer.forget(untitled);
+  assert.equal(analyzer.findingsFor(untitled).length, 0);
+
+  analyzer.dispose();
+  tokens.dispose();
+});
+
+test('#6 findings follow edits, and a fix refuses to land on changed code', async () => {
+  const { analyzer, tokens } = await readyAnalyzer();
+  mockApiHandler = () => ({ body: JSON.stringify({ success: true, findings: [{ ...evalFinding }], summary: '' }) });
+  const uri = vscodeApi.Uri.file('/repo/src/moved.ts');
+  const doc = createMockDoc(uri, 'const a = 1;\neval(x);\n');
+  await analyzer.scan({ document: doc, explicit: true });
+  const finding = analyzer.findingsFor(doc)[0]!.finding;
+
+  // Two lines inserted above: the finding moves from line 2 to line 4.
+  const moved = createMockDoc(uri, '// one\n// two\nconst a = 1;\neval(x);\n', 'typescript', 2);
+  analyzer.onDocumentChanged(changeEvent(moved, 0, '// one\n// two\n'));
+  assert.equal(finding.line, 4);
+  assert.deepEqual(analyzer.locate(moved, finding), { startLine: 3, endLine: 3 });
+  assert.equal(analyzer.findingsFor(moved)[0]?.range.start.line, 3);
+
+  // The reviewed line itself was edited: no location, so no fix.
+  const edited = createMockDoc(uri, '// one\n// two\nconst a = 1;\neval(y);\n', 'typescript', 3);
+  assert.equal(analyzer.locate(edited, finding), null);
+
+  analyzer.dispose();
+  tokens.dispose();
+});
+
+test('#11 an inserted lory-ignore takes effect immediately, even in manual mode', async () => {
+  const { analyzer, tokens } = await readyAnalyzer();
+  state.configValues['scanOn'] = 'manual';
+  mockApiHandler = () => ({ body: JSON.stringify({ success: true, findings: [{ ...evalFinding }], summary: '' }) });
+  const uri = vscodeApi.Uri.file('/repo/src/ignored.ts');
+  const doc = createMockDoc(uri, 'const a = 1;\neval(x);\n');
+  await analyzer.scan({ document: doc, explicit: true });
+  assert.equal(analyzer.findingsFor(doc).length, 1);
+
+  const suppressed = createMockDoc(uri, 'const a = 1;\n// lory-ignore Eval of user input\neval(x);\n', 'typescript', 2);
+  analyzer.onDocumentChanged(changeEvent(suppressed, 1, '// lory-ignore Eval of user input\n'));
+  assert.equal(analyzer.findingsFor(suppressed).length, 0);
+  assert.equal(state.diagnosticCollections[0]?.get(uri)?.length, 0);
+
+  // The quick fix applies through the verifying command, never via the Output panel.
+  const provider = new LoryCodeActionProvider();
+  const diag = toDiagnostic(evalFinding as never, new vscodeApi.Range(1, 0, 1, 8));
+  const actions = provider.provideCodeActions(doc, diag.range, { diagnostics: [diag], only: undefined, triggerKind: 1 });
+  assert.equal(actions[0]?.command?.command, 'lory.applyFindingFix');
+  assert.ok(!actions.some((a) => a.command?.command === 'lory.showOutput'));
+
+  analyzer.dispose();
+  tokens.dispose();
+});
+
+test('#10 the status bar reports consent and trust, not a stale idle', async () => {
+  const { analyzer, tokens, consent } = await readyAnalyzer();
+  const states: string[] = [];
+  analyzer.onStateChange((s) => states.push(s.status));
+  const doc = createMockDoc(vscodeApi.Uri.file('/repo/src/s.ts'), 'x;');
+
+  await consent.reset();
+  analyzer.refreshState(doc);
+  assert.equal(states.at(-1), 'needs-consent');
+
+  state.infoQueue.push('Review my code');
+  await consent.ensure(false);
+  state.isTrusted = false;
+  analyzer.refreshState(doc);
+  assert.equal(states.at(-1), 'untrusted');
+
+  state.isTrusted = true;
+  analyzer.refreshState(doc);
+  assert.equal(states.at(-1), 'idle');
+
+  analyzer.dispose();
+  tokens.dispose();
+});
+
+test('#8 files over 64 KB are blocked locally, and a small selection of them is not', () => {
+  const longLine = 'x'.repeat(70 * 1024);
+  const doc = createMockDoc(vscodeApi.Uri.file('/repo/src/big.ts'), `${longLine}\nconst ok = 1;`);
+  assert.match(scanBlocker(doc, readConfig(doc.uri)) ?? '', /64 KB/);
+  const selection = new vscodeApi.Range(new vscodeApi.Position(1, 0), new vscodeApi.Position(1, 13));
+  assert.equal(scanBlocker(doc, readConfig(doc.uri), selection), null);
+});
+
+test('#9 policy file edits are announced and scoped to their own folder', async () => {
+  state.workspaceFolders = [
+    { uri: vscodeApi.Uri.file('/a'), name: 'a', index: 0 },
+    { uri: vscodeApi.Uri.file('/b'), name: 'b', index: 1 },
+  ];
+  state.fsFiles.set(vscodeApi.Uri.file('/a/.loryignore').toString(), new TextEncoder().encode('gen/\n'));
+  const store = new PolicyStore();
+  const sub = await store.initialise();
+  let fired = 0;
+  store.onDidChangePolicy(() => fired++);
+
+  assert.deepEqual(store.getIgnorePatterns(vscodeApi.Uri.file('/a/x.ts')), ['**/gen/**']);
+  assert.deepEqual(store.getIgnorePatterns(vscodeApi.Uri.file('/b/x.ts')), []);
+  // Unscoped in a multi-root workspace: no folder's patterns leak in.
+  assert.deepEqual(store.getIgnorePatterns(undefined), []);
+
+  state.fsFiles.set(vscodeApi.Uri.file('/b/.loryignore').toString(), new TextEncoder().encode('tmp/\n'));
+  state.watchers[0]?.fireCreate(vscodeApi.Uri.file('/b/.loryignore'));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fired, 1);
+  assert.deepEqual(store.getIgnorePatterns(vscodeApi.Uri.file('/b/x.ts')), ['**/tmp/**']);
+
+  sub.dispose();
+  store.dispose();
+});
+
+test('#18 a lory-ignore-file marker past line 20 does not silence the next line', () => {
+  const lines = Array.from({ length: 30 }, (_, i) => `line${i + 1};`);
+  lines[24] = '// lory-ignore-file';
+  const doc = createMockDoc(vscodeApi.Uri.file('/repo/m.ts'), lines.join('\n'));
+  const f = { line: 26, title: 't', detail: '', severity: 'low' as const, confidence: 'high' as const };
+  assert.equal(isSuppressed(doc, f), false);
+  lines[24] = '// lory-ignore-next-line';
+  assert.equal(isSuppressed(createMockDoc(vscodeApi.Uri.file('/repo/m.ts'), lines.join('\n')), f), true);
+});
+
+function scanFixture(names: string[]) {
+  const uris = names.map((n) => vscodeApi.Uri.file(`/repo/src/${n}`));
+  for (const u of uris) {
+    state.documents.set(u.toString(), createMockDoc(u, 'const a = 1;\neval(x);\n'));
+  }
+  state.findFilesResult = uris;
+  return uris;
+}
+
+test('#5 a rejected token stops the batch instead of hammering the server', async () => {
+  const { analyzer, tokens, consent, client, log } = await readyAnalyzer();
+  scanFixture(['a.ts', 'b.ts', 'c.ts']);
+  let requests = 0;
+  mockApiHandler = () => {
+    requests++;
+    return { status: 401, body: '{"success":false}' };
+  };
+  const scanner = new WorkspaceScanner(client, consent, tokens, analyzer, log);
+  const summary = await scanner.scanWorkspace({ concurrency: 1 });
+  assert.equal(requests, 1);
+  assert.equal(summary?.filesScanned, 0);
+  assert.ok(state.messages.some((m) => /access token was rejected/.test(m.msg)));
+  assert.ok(!state.messages.some((m) => /clean/i.test(m.msg)));
+
+  analyzer.dispose();
+  tokens.dispose();
+});
+
+test('#5 a failed file is reported and shown as failed, never Clean; findings are counted after filters', async () => {
+  const { analyzer, tokens, consent, client, log } = await readyAnalyzer();
+  const [ok, bad] = scanFixture(['ok.ts', 'bad.ts']);
+  state.configValues['minimumSeverity'] = 'high';
+  mockApiHandler = (_url, body) =>
+    body.includes('"filename":"bad.ts"')
+      ? { status: 500, body: 'boom' }
+      : {
+          body: JSON.stringify({
+            success: true,
+            findings: [evalFinding, { ...evalFinding, line: 1, title: 'Low one', severity: 'low' }],
+            summary: '',
+          }),
+        };
+  const scanner = new WorkspaceScanner(client, consent, tokens, analyzer, log);
+  const summary = await scanner.scanWorkspace({ concurrency: 1 });
+  assert.equal(summary?.filesScanned, 1);
+  assert.equal(summary?.errors, 1);
+  // The low finding is below minimumSeverity, so it is not counted.
+  assert.equal(summary?.totalFindings, 1);
+  assert.ok(analyzer.getFailedFiles().has(bad!.toString()));
+
+  const assets = new LoryAssetsTreeProvider(analyzer);
+  const items = (await assets.getChildren()) as InstanceType<typeof AssetTreeItem>[];
+  const badItem = items.find((i) => i.uri.toString() === bad!.toString());
+  const okItem = items.find((i) => i.uri.toString() === ok!.toString());
+  assert.equal(badItem?.description, 'Scan failed');
+  assert.equal(okItem?.description, '1 finding(s)');
+  assert.ok(state.messages.some((m) => m.level === 'warn' && /1 file could not be reviewed/.test(m.msg)));
+  assets.dispose();
+
+  analyzer.dispose();
+  tokens.dispose();
+});
+
+test('#17 batch scans: untrusted workspaces ask first; changed files come from Git; folders recurse', async () => {
+  const { analyzer, tokens, consent, client, log } = await readyAnalyzer();
+  const [a, b] = scanFixture(['a.ts', 'b.ts']);
+  let requests = 0;
+  mockApiHandler = () => {
+    requests++;
+    return { body: JSON.stringify({ success: true, findings: [], summary: '' }) };
+  };
+  const scanner = new WorkspaceScanner(client, consent, tokens, analyzer, log);
+
+  state.isTrusted = false;
+  state.warnQueue.push(undefined);
+  assert.equal(await scanner.scanWorkspace(), null);
+  assert.equal(requests, 0);
+  state.isTrusted = true;
+
+  state.gitChanges = [b!];
+  const changed = await scanner.scanChanged({ concurrency: 1 });
+  assert.equal(changed?.filesScanned, 1);
+  assert.equal(requests, 1);
+
+  state.dirs.add(vscodeApi.Uri.file('/repo/src').toString());
+  const folder = await scanner.scanResources([vscodeApi.Uri.file('/repo/src')], { concurrency: 1 });
+  assert.equal(folder?.filesScanned, 2);
+  assert.ok(analyzer.getScannedFiles().includes(a!.toString()));
+
+  analyzer.dispose();
+  tokens.dispose();
+});
+
+test('#9 #14 #16 extension wiring: manifest commands, code actions for every file, badge, explain actions', async () => {
+  const pkg = JSON.parse(readFileSync(`${process.cwd()}/package.json`, 'utf8')) as {
+    contributes: { commands: Array<{ command: string }> };
+  };
+  const mem = createMemorySecrets();
+  const subscriptions: vscodeTypes.Disposable[] = [];
+  const context = {
+    subscriptions,
+    secrets: mem.secrets,
+    globalState: createMemoryMemento(),
+    extension: { packageJSON: { version: '1.2.0' } },
+  } as unknown as vscodeTypes.ExtensionContext;
+  await mem.secrets.store('lory.accessToken', 'lkmcp_wiring_token_123');
+  // Never let the suite reach the real platform.
+  state.configValues['baseUrl'] = `http://127.0.0.1:${apiPort}`;
+  await activate(context);
+
+  // Every contributed command has a handler.
+  for (const { command } of pkg.contributes.commands) {
+    assert.ok(state.commands.has(command), `${command} is contributed but not registered`);
+  }
+
+  // #9: quick fixes are offered for any file, not just the startup languages.
+  const selector = state.codeActionRegistrations[0]?.selector;
+  assert.deepEqual(selector, [{ scheme: 'file' }, { scheme: 'untitled' }]);
+
+  // #14: the findings view carries a live badge.
+  mockApiHandler = () => ({ body: JSON.stringify({ success: true, findings: [{ ...evalFinding }], summary: '' }) });
+  const uri = vscodeApi.Uri.file('/repo/src/badge.ts');
+  const doc = createMockDoc(uri, 'const a = 1;\neval(x);\n');
+  state.documents.set(uri.toString(), doc);
+  state.activeTextEditor = { document: doc, selection: new vscodeApi.Selection(0, 0, 0, 0) };
+  state.infoQueue.push('Review my code');
+  await vscodeApi.commands.executeCommand('lory.scanFile');
+  assert.equal(state.treeViews.get('lory.findingsView')?.badge?.value, 1);
+
+  // #16: Explain opens one panel; its buttons act on the stored finding only.
+  const findingsTree = state.treeProviders.get('lory.findingsView')!;
+  const groups = (await findingsTree.getChildren()) as unknown[];
+  const items = (await findingsTree.getChildren(groups[0])) as unknown[];
+  await vscodeApi.commands.executeCommand('lory.explainFinding', items[0]);
+  const panel = state.webviewPanels[0]!;
+  assert.match(panel.webview.html, /Eval of user input/);
+  const before = state.appliedEdits.length;
+  panel.webview.fire({ action: 'runCommand', command: 'workbench.action.terminal.new' });
+  panel.webview.fire('apply');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(state.appliedEdits.length, before);
+  panel.webview.fire({ action: 'ignore' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(state.appliedEdits.length, before + 1);
+  assert.equal(state.treeViews.get('lory.findingsView')?.badge, undefined);
+
+  // #18: palette-only commands answer politely when invoked with no target.
+  await vscodeApi.commands.executeCommand('lory.applyFindingFix');
+  await vscodeApi.commands.executeCommand('lory.scanAsset');
+  assert.ok(state.messages.some((m) => /Pick a finding/.test(m.msg)));
+
+  for (const d of subscriptions) {
+    d.dispose();
+  }
+});
+
+test('#15 a manually entered token is checked with the server before it is saved', async () => {
+  const mem = createMemorySecrets();
+  const store = new TokenStore(mem.secrets);
+  await store.initialise();
+  let verdict: 'ok' | 'rejected' = 'rejected';
+  store.setServices({
+    refresh: async () => ({ ok: false, permanent: true, message: 'n/a' }),
+    userInfo: async () =>
+      verdict === 'ok'
+        ? { ok: true, info: { userEmail: 'dev@example.test', companyName: 'Example Co' } }
+        : { ok: false, status: 401, message: 'invalid_token' },
+  });
+
+  state.inputQueue.push('lkmcp_rejected_token_1');
+  state.errorQueue.push(undefined);
+  assert.equal(await store.prompt(), false);
+  assert.equal(store.current(), undefined);
+
+  verdict = 'ok';
+  state.inputQueue.push('lkmcp_accepted_token_1');
+  assert.equal(await store.prompt(), true);
+  assert.equal(store.getAccountInfo()?.userEmail, 'dev@example.test');
+  assert.equal(store.getAccountInfo()?.companyName, 'Example Co');
+  store.dispose();
 });

@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 
 import { DIAGNOSTIC_SOURCE, findingOf } from './diagnostics.ts';
+import { codeFence } from './html.ts';
+import { commentFor } from './suppress.ts';
 import type { Finding } from './types.ts';
 
 /**
@@ -36,7 +38,7 @@ export class LoryCodeActionProvider implements vscode.CodeActionProvider {
         actions.push(this.applyFix(document, diagnostic, finding));
         actions.push(this.previewFix(document, diagnostic, finding));
       }
-      actions.push(this.explain(diagnostic, finding));
+      actions.push(this.explain(document, diagnostic, finding));
       actions.push(this.reportFalsePositive(document, diagnostic, finding));
       actions.push(this.suppressLine(document, diagnostic, finding));
     }
@@ -44,6 +46,12 @@ export class LoryCodeActionProvider implements vscode.CodeActionProvider {
     return actions;
   }
 
+  /**
+   * Applying goes through `lory.applyFindingFix` rather than a precomputed
+   * edit, so the reviewed code is located and verified at the moment the fix
+   * lands; the finding is then dismissed. A fix note is part of the title so it
+   * is read before choosing, not hidden in a log.
+   */
   private applyFix(
     document: vscode.TextDocument,
     diagnostic: vscode.Diagnostic,
@@ -54,28 +62,11 @@ export class LoryCodeActionProvider implements vscode.CodeActionProvider {
       vscode.CodeActionKind.QuickFix
     );
     action.diagnostics = [diagnostic];
-
-    // Replace whole lines, not the diagnostic's range: the range starts at the
-    // first non-whitespace character so the squiggle skips the indent, but a
-    // replacement has to own the indent or the fix lands double-indented.
-    const startLine = diagnostic.range.start.line;
-    const endLine = diagnostic.range.end.line;
-    const replaceRange = new vscode.Range(
-      new vscode.Position(startLine, 0),
-      document.lineAt(endLine).range.end
-    );
-
-    const edit = new vscode.WorkspaceEdit();
-    edit.replace(document.uri, replaceRange, stripTrailingNewline(finding.fix!));
-    action.edit = edit;
-
-    if (finding.fix_note) {
-      action.command = {
-        command: 'lory.showOutput',
-        title: finding.fix_note,
-      };
-    }
-
+    action.command = {
+      command: 'lory.applyFindingFix',
+      title: finding.fix_note ?? 'Apply Fix',
+      arguments: [document, finding],
+    };
     return action;
   }
 
@@ -103,19 +94,23 @@ export class LoryCodeActionProvider implements vscode.CodeActionProvider {
     finding: Finding
   ): vscode.CodeAction {
     const action = new vscode.CodeAction(
-      `Lory: report false positive for ${finding.title}`,
+      `Lory: mark as false positive (adds lory-ignore) for ${finding.title}`,
       vscode.CodeActionKind.QuickFix
     );
     action.diagnostics = [diagnostic];
     action.command = {
       command: 'lory.reportFalsePositive',
-      title: 'Report False Positive',
+      title: 'Mark as False Positive',
       arguments: [document, finding],
     };
     return action;
   }
 
-  private explain(diagnostic: vscode.Diagnostic, finding: Finding): vscode.CodeAction {
+  private explain(
+    document: vscode.TextDocument,
+    diagnostic: vscode.Diagnostic,
+    finding: Finding
+  ): vscode.CodeAction {
     const action = new vscode.CodeAction(
       `Lory: explain ${finding.title}`,
       vscode.CodeActionKind.QuickFix
@@ -124,7 +119,7 @@ export class LoryCodeActionProvider implements vscode.CodeActionProvider {
     action.command = {
       command: 'lory.explainFinding',
       title: 'Explain',
-      arguments: [finding],
+      arguments: [finding, document.uri],
     };
     return action;
   }
@@ -175,7 +170,9 @@ export function explanationMarkdown(finding: Finding): vscode.MarkdownString {
 
   if (finding.fix) {
     md.appendMarkdown('\n**Suggested fix**\n');
-    md.appendCodeblock(stripTrailingNewline(finding.fix));
+    const fix = stripTrailingNewline(finding.fix);
+    const fence = codeFence(fix);
+    md.appendMarkdown(`\n${fence}\n${fix}\n${fence}\n`);
   }
   if (finding.fix_note) {
     md.appendMarkdown(`\n${finding.fix_note}\n`);
@@ -186,32 +183,4 @@ export function explanationMarkdown(finding: Finding): vscode.MarkdownString {
 
 function stripTrailingNewline(text: string): string {
   return text.replace(/\r?\n$/, '');
-}
-
-/**
- * Line-comment syntax per language.
- *
- * Only languages in the default `lory.languages` list are covered; anything
- * else gets `//`, which is wrong for a handful but harmless -- the developer
- * sees the inserted line immediately and can fix it.
- */
-function commentFor(languageId: string, text: string): string {
-  switch (languageId) {
-    case 'python':
-    case 'ruby':
-    case 'shellscript':
-    case 'yaml':
-    case 'dockerfile':
-    case 'terraform':
-    case 'powershell':
-      return `# ${text}`;
-    case 'sql':
-      return `-- ${text}`;
-    case 'html':
-    case 'vue':
-    case 'svelte':
-      return `<!-- ${text} -->`;
-    default:
-      return `// ${text}`;
-  }
 }

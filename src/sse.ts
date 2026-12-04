@@ -45,8 +45,11 @@ export async function* readSSE(
       }
     }
 
-    // A stream that ends without a trailing blank line still has one event in it.
+    // A stream that ends without a trailing blank line still has one event in
+    // it. Flush the decoder first so a multi-byte character split across the
+    // final chunk is not lost.
     if (!signal.aborted) {
+      buffer += decoder.decode();
       const trailing = parseSSEChunk(buffer);
       if (trailing) {
         yield trailing;

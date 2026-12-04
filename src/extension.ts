@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 
 import { Analyzer } from './analyzer.ts';
-import { LoryCodeActionProvider, explanationMarkdown } from './actions.ts';
+import { LoryCodeActionProvider } from './actions.ts';
 import { LoryClient } from './client.ts';
 import { readConfig, scanBlocker, setActivePolicyStore } from './config.ts';
 import { ConsentGate } from './consent.ts';
@@ -10,93 +10,167 @@ import { TokenStore } from './token.ts';
 import { PolicyStore } from './policyStore.ts';
 import { WorkspaceScanner } from './workspace.ts';
 import { loginSSO } from './auth.ts';
+import { fetchUserInfo, refreshOAuthToken } from './pkce.ts';
+import { ExplainPanel } from './explain.ts';
 import {
   LoryDiffProvider,
   FIX_SCHEME,
   previewFindingFix,
   applyFixToDocument,
+  ignoreFinding,
   reportFalsePositive,
+  type FindingTracker,
 } from './diff.ts';
 import {
   LoryFindingsTreeProvider,
   LoryAssetsTreeProvider,
   LoryAccountTreeProvider,
   FindingTreeItem,
-  type AssetTreeItem,
+  AssetTreeItem,
 } from './treeview.ts';
-import type { Finding } from './types.ts';
+import { isFinding, type Finding } from './types.ts';
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const log = vscode.window.createOutputChannel('Lory', { log: true });
+  context.subscriptions.push(log);
 
   const policyStore = new PolicyStore();
   setActivePolicyStore(policyStore);
   context.subscriptions.push(policyStore, await policyStore.initialise());
 
-  const config = readConfig();
-
   const tokens = new TokenStore(context.secrets);
+  // Resolved per call so a changed lory.baseUrl applies without a reload.
+  tokens.setServices({
+    refresh: (refreshToken) =>
+      refreshOAuthToken(readConfig().baseUrl, refreshToken, (m) => log.warn(m)),
+    userInfo: (token) => fetchUserInfo(readConfig().baseUrl, token),
+  });
   context.subscriptions.push(tokens, await tokens.initialise());
 
+  const config = readConfig();
   const client = new LoryClient({
     baseUrl: config.baseUrl,
     timeoutMs: config.timeoutMs,
     userAgent: `lory-vscode/${version(context)}`,
     token: tokens.current(),
+    // Renews an SSO session shortly before it expires, and once more after a 401.
+    getToken: () => tokens.ensureFresh(),
+    onUnauthorized: () => tokens.ensureFresh(true),
   });
-
-  // Setting the token in another window or via SSO takes effect immediately without a reload.
-  context.subscriptions.push(
-    tokens.onDidChange((token) => {
-      client.update({ token });
-      log.info(token ? 'Access token configured.' : 'Access token cleared.');
-      const active = vscode.window.activeTextEditor?.document;
-      analyzer.refreshState(active);
-    })
-  );
 
   const consent = new ConsentGate(context.globalState);
   const analyzer = new Analyzer(client, consent, tokens, log);
   const status = new StatusBar();
   const scanner = new WorkspaceScanner(client, consent, tokens, analyzer, log);
   const diffProvider = new LoryDiffProvider();
+  const tracker: FindingTracker = {
+    locate: (document, finding) => analyzer.locate(document, finding),
+    dismiss: (uri, finding) => analyzer.dismiss(uri, finding),
+  };
+
+  const explainPanel = new ExplainPanel(async (action, finding, uri) => {
+    if (action === 'open') {
+      const document = await vscode.workspace.openTextDocument(uri);
+      const at = analyzer.locate(document, finding);
+      const line = at ? at.startLine : Math.max(0, finding.line - 1);
+      await vscode.window.showTextDocument(document, {
+        viewColumn: vscode.ViewColumn.One,
+        selection: new vscode.Range(line, 0, line, 0),
+      });
+      return;
+    }
+    const document = await vscode.workspace.openTextDocument(uri);
+    if (action === 'apply') {
+      await applyFixToDocument(document, finding, tracker);
+    } else if (action === 'preview') {
+      await previewFindingFix(document, finding, diffProvider, tracker);
+    } else if (action === 'ignore') {
+      await ignoreFinding(document, finding, tracker);
+    } else if (action === 'falsePositive') {
+      await reportFalsePositive(document, finding, tracker, log);
+    }
+  });
 
   context.subscriptions.push(
-    log,
     analyzer,
     status,
     diffProvider,
-    vscode.workspace.registerTextDocumentContentProvider(FIX_SCHEME, diffProvider)
+    explainPanel,
+    vscode.workspace.registerTextDocumentContentProvider(FIX_SCHEME, diffProvider),
+    analyzer.onStateChange((state) => status.render(state))
   );
-  context.subscriptions.push(analyzer.onStateChange((state) => status.render(state)));
 
-  // ── TreeView Providers ───────────────────────────────────────────────
+  // Setting the token in another window or via SSO takes effect immediately.
+  context.subscriptions.push(
+    tokens.onDidChange((token) => {
+      client.update({ token });
+      log.info(token ? 'Access token configured.' : 'Access token cleared.');
+      updateContext(vscode.window.activeTextEditor?.document, tokens);
+      analyzer.refreshState(vscode.window.activeTextEditor?.document);
+    }),
+    tokens.onDidSignOut((reason) => {
+      log.warn(`Signed out: ${reason}`);
+      void vscode.window.showWarningMessage(reason, 'Sign In').then((choice) => {
+        if (choice === 'Sign In') {
+          void vscode.commands.executeCommand('lory.login');
+        }
+      });
+    })
+  );
+
+  // ── Tree views ───────────────────────────────────────────────────────
 
   const findingsTreeProvider = new LoryFindingsTreeProvider(analyzer);
   const assetsTreeProvider = new LoryAssetsTreeProvider(analyzer);
   const accountTreeProvider = new LoryAccountTreeProvider(tokens);
+  const findingsView = vscode.window.createTreeView('lory.findingsView', {
+    treeDataProvider: findingsTreeProvider,
+    showCollapseAll: true,
+  });
+  const updateBadge = (): void => {
+    const total = analyzer.totalFindings();
+    findingsView.badge =
+      total > 0 ? { value: total, tooltip: `${total} open Lory finding${total === 1 ? '' : 's'}` } : undefined;
+  };
+  updateBadge();
 
   context.subscriptions.push(
-    vscode.window.registerTreeDataProvider('lory.findingsView', findingsTreeProvider),
-    vscode.window.registerTreeDataProvider('lory.assetsView', assetsTreeProvider),
-    vscode.window.registerTreeDataProvider('lory.accountView', accountTreeProvider)
+    findingsTreeProvider,
+    assetsTreeProvider,
+    accountTreeProvider,
+    findingsView,
+    vscode.window.createTreeView('lory.assetsView', { treeDataProvider: assetsTreeProvider }),
+    vscode.window.createTreeView('lory.accountView', { treeDataProvider: accountTreeProvider }),
+    analyzer.onDidChangeFindings(updateBadge)
   );
 
-  // ── Editor events ────────────────────────────────────────────────────
+  // ── Editor, settings, policy, and trust events ───────────────────────
+
+  /** Re-apply settings and policy everywhere: cache, findings, context, trees. */
+  const reapplyConfiguration = async (): Promise<void> => {
+    analyzer.invalidateCache();
+    await analyzer.rerenderAll();
+    const active = vscode.window.activeTextEditor?.document;
+    updateContext(active, tokens);
+    analyzer.refreshState(active);
+    findingsTreeProvider.refresh();
+    assetsTreeProvider.refresh();
+  };
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.contentChanges.length === 0) {
         return;
       }
+      // Move findings with their code first, then queue a fresh review.
+      analyzer.onDocumentChanged(event);
       analyzer.schedule(event.document);
     }),
 
     vscode.workspace.onDidSaveTextDocument((document) => {
-      const cfg = readConfig(document.uri);
       // 'manual' means exactly that. 'type' still scans on save so the file is
       // reviewed whole even when the last edit was inside a debounce window.
-      if (cfg.scanOn !== 'manual') {
+      if (readConfig(document.uri).scanOn !== 'manual') {
         void analyzer.scan({ document });
       }
     }),
@@ -104,7 +178,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.workspace.onDidCloseTextDocument((document) => analyzer.forget(document)),
 
     vscode.window.onDidChangeActiveTextEditor((editor) => {
-      updateContext(editor?.document);
+      updateContext(editor?.document, tokens);
       analyzer.refreshState(editor?.document);
     }),
 
@@ -115,20 +189,46 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const next = readConfig();
       client.update({ baseUrl: next.baseUrl, timeoutMs: next.timeoutMs });
       // Filter settings change what is displayed rather than what is found, so
-      // the visible findings are re-filtered in place instead of re-requested.
-      analyzer.invalidateCache();
-      const active = vscode.window.activeTextEditor?.document;
-      if (active) {
-        analyzer.rerender(active);
-        updateContext(active);
-        analyzer.refreshState(active);
-      }
-      findingsTreeProvider.refresh();
-      assetsTreeProvider.refresh();
+      // visible findings are re-filtered in place instead of re-requested.
+      void reapplyConfiguration();
+    }),
+
+    policyStore.onDidChangePolicy(() => {
+      log.info('Policy file changed; re-applying .loryignore and .lorikeet.json.');
+      void reapplyConfiguration();
+    }),
+
+    vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      updateContext(vscode.window.activeTextEditor?.document, tokens);
+      analyzer.refreshState(vscode.window.activeTextEditor?.document);
     })
   );
 
   // ── Commands ─────────────────────────────────────────────────────────
+
+  /**
+   * Resolve the (document, finding) a fix/explain command acts on. Called from
+   * a quick fix with (document, finding), from the tree with a FindingTreeItem,
+   * or (via a keybinding) with nothing at all, which is answered politely.
+   */
+  const resolveTarget = async (
+    first: unknown,
+    second: unknown
+  ): Promise<{ document: vscode.TextDocument; finding: Finding } | undefined> => {
+    if (first instanceof FindingTreeItem) {
+      return { document: await vscode.workspace.openTextDocument(first.uri), finding: first.finding };
+    }
+    if (isTextDocument(first) && isFinding(second)) {
+      return { document: first, finding: second };
+    }
+    if (first instanceof vscode.Uri && isFinding(second)) {
+      return { document: await vscode.workspace.openTextDocument(first), finding: second };
+    }
+    void vscode.window.showInformationMessage(
+      'Pick a finding from the Lory view or a quick fix on a Lory diagnostic.'
+    );
+    return undefined;
+  };
 
   context.subscriptions.push(
     vscode.commands.registerCommand('lory.scanFile', async () => {
@@ -155,9 +255,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await analyzer.scan({ document: editor.document, range: selection, explicit: true });
     }),
 
-    vscode.commands.registerCommand('lory.scanWorkspace', async () => {
-      await scanner.scanWorkspace();
-    }),
+    vscode.commands.registerCommand('lory.scanWorkspace', () => scanner.scanWorkspace()),
+
+    vscode.commands.registerCommand('lory.scanChanged', () => scanner.scanChanged()),
+
+    vscode.commands.registerCommand(
+      'lory.scanExplorer',
+      async (clicked?: vscode.Uri, selected?: vscode.Uri[]) => {
+        const resources =
+          selected && selected.length > 0 ? selected : clicked instanceof vscode.Uri ? [clicked] : [];
+        await scanner.scanResources(resources);
+      }
+    ),
 
     vscode.commands.registerCommand('lory.clearFile', () => {
       const document = vscode.window.activeTextEditor?.document;
@@ -170,113 +279,90 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     vscode.commands.registerCommand('lory.showOutput', () => log.show(true)),
 
-    vscode.commands.registerCommand('lory.refreshFindings', () => {
+    vscode.commands.registerCommand('lory.refreshFindings', async () => {
       findingsTreeProvider.refresh();
       assetsTreeProvider.refresh();
+      if (tokens.current()) {
+        const problem = await tokens.refreshAccount();
+        if (problem) {
+          void vscode.window.showWarningMessage(problem);
+        }
+      }
       accountTreeProvider.refresh();
     }),
 
     vscode.commands.registerCommand('lory.toggleAutoScan', async () => {
       const settings = vscode.workspace.getConfiguration('lory');
-      const current = settings.get<string>('scanOn', 'type');
-      const next = current === 'type' ? 'save' : 'type';
+      const next = settings.get<string>('scanOn', 'type') === 'type' ? 'save' : 'type';
       await settings.update('scanOn', next, vscode.ConfigurationTarget.Global);
       void vscode.window.showInformationMessage(
-        next === 'type'
-          ? 'Lory will review while you type.'
-          : 'Lory will review on save only.'
+        next === 'type' ? 'Lory will review while you type.' : 'Lory will review on save only.'
       );
     }),
 
     vscode.commands.registerCommand('lory.resetConsent', async () => {
       await consent.reset();
       analyzer.clearAll();
-      void vscode.window.showInformationMessage(
-        'Lory will ask again before sending code for review.'
-      );
+      void vscode.window.showInformationMessage('Lory will ask again before sending code for review.');
     }),
 
-    vscode.commands.registerCommand(
-      'lory.explainFinding',
-      async (arg: Finding | FindingTreeItem) => {
-        const finding = arg instanceof FindingTreeItem ? arg.finding : arg;
-        await showExplanation(finding);
+    vscode.commands.registerCommand('lory.explainFinding', (first: unknown, second: unknown) => {
+      if (first instanceof FindingTreeItem) {
+        explainPanel.show(first.finding, first.uri);
+      } else if (isFinding(first)) {
+        explainPanel.show(first, second instanceof vscode.Uri ? second : undefined);
+      } else {
+        void vscode.window.showInformationMessage('Pick a finding in the Lory view to explain.');
       }
-    ),
+    }),
 
-    vscode.commands.registerCommand(
-      'lory.previewFix',
-      async (first: vscode.TextDocument | FindingTreeItem, second?: Finding) => {
-        let doc: vscode.TextDocument;
-        let finding: Finding;
-        if (second) {
-          doc = first as vscode.TextDocument;
-          finding = second;
-        } else {
-          const item = first as FindingTreeItem;
-          doc = await vscode.workspace.openTextDocument(item.uri);
-          finding = item.finding;
-        }
-        await previewFindingFix(doc, finding, diffProvider);
+    vscode.commands.registerCommand('lory.previewFix', async (first: unknown, second: unknown) => {
+      const target = await resolveTarget(first, second);
+      if (target) {
+        await previewFindingFix(target.document, target.finding, diffProvider, tracker);
       }
-    ),
+    }),
 
-    vscode.commands.registerCommand(
-      'lory.applyFindingFix',
-      async (first: vscode.TextDocument | FindingTreeItem, second?: Finding) => {
-        let doc: vscode.TextDocument;
-        let finding: Finding;
-        if (second) {
-          doc = first as vscode.TextDocument;
-          finding = second;
-        } else {
-          const item = first as FindingTreeItem;
-          doc = await vscode.workspace.openTextDocument(item.uri);
-          finding = item.finding;
-        }
-        await applyFixToDocument(doc, finding);
+    vscode.commands.registerCommand('lory.applyFindingFix', async (first: unknown, second: unknown) => {
+      const target = await resolveTarget(first, second);
+      if (target) {
+        await applyFixToDocument(target.document, target.finding, tracker);
       }
-    ),
+    }),
 
-    vscode.commands.registerCommand(
-      'lory.reportFalsePositive',
-      async (first: vscode.TextDocument | FindingTreeItem, second?: Finding) => {
-        let doc: vscode.TextDocument;
-        let finding: Finding;
-        if (second) {
-          doc = first as vscode.TextDocument;
-          finding = second;
-        } else {
-          const item = first as FindingTreeItem;
-          doc = await vscode.workspace.openTextDocument(item.uri);
-          finding = item.finding;
-        }
-        const cfg = readConfig(doc.uri);
-        await reportFalsePositive(doc, finding, cfg.baseUrl, log);
+    vscode.commands.registerCommand('lory.reportFalsePositive', async (first: unknown, second: unknown) => {
+      const target = await resolveTarget(first, second);
+      if (target) {
+        await reportFalsePositive(target.document, target.finding, tracker, log);
       }
-    ),
+    }),
 
-    vscode.commands.registerCommand('lory.scanAsset', async (item: AssetTreeItem) => {
+    vscode.commands.registerCommand('lory.scanAsset', async (item?: AssetTreeItem) => {
+      if (!(item instanceof AssetTreeItem)) {
+        void vscode.window.showInformationMessage('Pick a file in the Scanned Assets view to scan.');
+        return;
+      }
       const doc = await vscode.workspace.openTextDocument(item.uri);
       await analyzer.scan({ document: doc, explicit: true });
     }),
 
     vscode.commands.registerCommand('lory.login', async () => {
-      const cfg = readConfig();
-      const result = await loginSSO({ baseUrl: cfg.baseUrl, tokenStore: tokens, log });
-      if (result.success && result.account) {
-        void vscode.window.showInformationMessage(
-          `🦜 Authenticated with Lorikeet Security as ${result.account.userEmail} (${result.account.companyName}).`
-        );
-      } else if (!result.success && result.error) {
-        void vscode.window.showErrorMessage(`SSO Authentication failed: ${result.error}`);
+      const result = await loginSSO({ baseUrl: readConfig().baseUrl, tokenStore: tokens, log });
+      if (result.success) {
+        const who = result.account?.userEmail
+          ? ` as ${result.account.userEmail}${result.account.companyName ? ` (${result.account.companyName})` : ''}`
+          : '';
+        void vscode.window.showInformationMessage(`Signed in to Lorikeet Security${who}.`);
+      } else if (result.error) {
+        void vscode.window.showErrorMessage(`Sign-in failed: ${result.error}`);
       }
     }),
 
     vscode.commands.registerCommand('lory.setToken', async () => {
       if (await tokens.prompt()) {
+        const email = tokens.getAccountInfo()?.userEmail;
         void vscode.window.showInformationMessage(
-          'Lory access token saved. Your rate limit is now keyed to the token.'
+          `Lory access token saved${email ? ` for ${email}` : ''}.`
         );
       }
     }),
@@ -284,65 +370,67 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('lory.clearToken', async () => {
       await tokens.clear();
       void vscode.window.showInformationMessage(
-        'Lory access token removed. Set a new access token to reactivate reviews.'
+        'Lory access token removed. Sign in or set a new token to reactivate reviews.'
       );
     }),
 
     vscode.commands.registerCommand('lory.openDashboard', async () => {
-      await vscode.env.openExternal(
-        vscode.Uri.parse('https://lorikeetsecurity.com/talon/dashboard/mcp')
-      );
+      await vscode.env.openExternal(vscode.Uri.parse(`${readConfig().baseUrl}/talon/dashboard/mcp`));
     }),
 
     vscode.commands.registerCommand('lory.subscribe', async () => {
-      await vscode.env.openExternal(
-        vscode.Uri.parse('https://lorikeetsecurity.com/pricing')
-      );
+      await vscode.env.openExternal(vscode.Uri.parse(`${readConfig().baseUrl}/pricing`));
     })
   );
 
   // ── Providers ────────────────────────────────────────────────────────
 
+  // Registered for every file and untitled buffer rather than the languages
+  // configured at startup: the provider only answers for Lory diagnostics, and
+  // a language added later in settings or .lorikeet.json gets quick fixes
+  // without a reload.
   context.subscriptions.push(
     vscode.languages.registerCodeActionsProvider(
-      readConfig().languages.map((language) => ({ language })),
+      [{ scheme: 'file' }, { scheme: 'untitled' }],
       new LoryCodeActionProvider(),
       LoryCodeActionProvider.metadata
     )
   );
 
-  updateContext(vscode.window.activeTextEditor?.document);
+  updateContext(vscode.window.activeTextEditor?.document, tokens);
+  analyzer.refreshState(vscode.window.activeTextEditor?.document);
   log.info(`Lory active. Endpoint: ${client.reviewUrl}`);
+
+  // Fill in real account details for a token saved before 1.2.0, in the background.
+  if (tokens.current() && !tokens.getAccountInfo()?.userEmail) {
+    void tokens.refreshAccount().then((problem) => {
+      if (problem) {
+        log.warn(problem);
+      }
+    });
+  }
 }
 
 export function deactivate(): void {
   // Everything is registered in context.subscriptions and disposed by VS Code.
 }
 
-/** Drives the `lory.canScan` when-clause on the editor title button. */
-function updateContext(document: vscode.TextDocument | undefined): void {
+/** Drives the `lory.canScan` and `lory.signedIn` when-clauses. */
+function updateContext(document: vscode.TextDocument | undefined, tokens: TokenStore): void {
   const canScan =
     document !== undefined && scanBlocker(document, readConfig(document.uri)) === null;
   void vscode.commands.executeCommand('setContext', 'lory.canScan', canScan);
+  void vscode.commands.executeCommand('setContext', 'lory.signedIn', tokens.current() !== undefined);
 }
 
-/**
- * Show a finding's full explanation.
- *
- * A webview would be heavier and a modal would block; the Markdown preview of a
- * virtual document reuses the editor the developer is already looking at.
- */
-async function showExplanation(finding: Finding): Promise<void> {
-  const markdown = explanationMarkdown(finding).value;
-  const document = await vscode.workspace.openTextDocument({
-    content: markdown,
-    language: 'markdown',
-  });
-  await vscode.window.showTextDocument(document, {
-    preview: true,
-    viewColumn: vscode.ViewColumn.Beside,
-  });
-  await vscode.commands.executeCommand('markdown.showPreview');
+function isTextDocument(value: unknown): value is vscode.TextDocument {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'uri' in value &&
+    'getText' in value &&
+    typeof (value as { getText: unknown }).getText === 'function'
+  );
 }
 
 function version(context: vscode.ExtensionContext): string {

@@ -20,6 +20,22 @@ export function matchesAny(patterns: string[], ...paths: string[]): boolean {
   return patterns.some((pattern) => paths.some((path) => matchGlob(pattern, path)));
 }
 
+/**
+ * Ordered exclusion with .gitignore-style negation: the last pattern that
+ * matches decides, and a pattern starting with `!` re-includes the path.
+ */
+export function isPathExcluded(patterns: string[], ...paths: string[]): boolean {
+  let excluded = false;
+  for (const pattern of patterns) {
+    const negated = pattern.startsWith('!');
+    const body = negated ? pattern.slice(1) : pattern;
+    if (body !== '' && paths.some((path) => matchGlob(body, path))) {
+      excluded = !negated;
+    }
+  }
+  return excluded;
+}
+
 function toRegExp(pattern: string): RegExp {
   const cached = cache.get(pattern);
   if (cached) {

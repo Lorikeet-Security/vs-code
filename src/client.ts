@@ -16,11 +16,14 @@ export class LoryError extends Error {
   // Declared and assigned rather than a constructor parameter property, so this
   // module stays loadable by `node --test --experimental-strip-types`.
   readonly kind: LoryErrorKind;
+  /** Seconds the server asked to wait (from Retry-After), for rate limits. */
+  readonly retryAfterSec: number | undefined;
 
-  constructor(message: string, kind: LoryErrorKind) {
+  constructor(message: string, kind: LoryErrorKind, retryAfterSec?: number) {
     super(message);
     this.name = 'LoryError';
     this.kind = kind;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -35,6 +38,16 @@ export interface ClientOptions {
    * and verifies permissions.
    */
   token?: string | undefined;
+  /**
+   * Resolve the token to send, renewing an expiring SSO session first. Takes
+   * precedence over `token` when set.
+   */
+  getToken?: (() => Promise<string | undefined>) | undefined;
+  /**
+   * Called once after a 401. Returns a renewed token to retry with, or
+   * undefined when there is nothing better to try.
+   */
+  onUnauthorized?: (() => Promise<string | undefined>) | undefined;
 }
 
 /**
@@ -68,81 +81,113 @@ export class LoryClient {
     signal: AbortSignal,
     onFinding?: (finding: Finding) => void
   ): Promise<ReviewResult> {
-    if (!this.options.token || this.options.token.trim() === '') {
+    const token = this.options.getToken ? await this.options.getToken() : this.options.token;
+    if (!token || token.trim() === '') {
       throw new LoryError(
-        'A valid Lorikeet Security access token is required. Run "Lory: Set Access Token" or subscribe at https://lorikeetsecurity.com/pricing.',
+        `A valid Lorikeet Security access token is required. Run "Lory: Sign In via Lorikeet SSO" or "Lory: Set Access Token", or subscribe at ${this.options.baseUrl}/pricing.`,
         'auth'
       );
     }
 
+    try {
+      return await this.attempt(request, signal, token, onFinding);
+    } catch (err) {
+      if (err instanceof LoryError && err.kind === 'auth' && this.options.onUnauthorized) {
+        const renewed = await this.options.onUnauthorized();
+        if (renewed && renewed !== token) {
+          return this.attempt(request, signal, renewed, onFinding);
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async attempt(
+    request: ReviewRequest,
+    signal: AbortSignal,
+    token: string,
+    onFinding?: (finding: Finding) => void
+  ): Promise<ReviewResult> {
     const stream = request.stream !== false && onFinding !== undefined;
 
-    // A caller-supplied signal cancels on the next keystroke; the timeout signal
-    // cancels a server that never answers. Either aborts the same fetch.
-    const timeout = AbortSignal.timeout(this.options.timeoutMs);
-    const combined = anySignal([signal, timeout]);
+    // A caller-supplied signal cancels on the next keystroke; the timeout
+    // cancels a server that never answers or stalls mid-stream. Either aborts
+    // the same fetch and the same stream read.
+    const deadline = withTimeout(signal, this.options.timeoutMs);
+    const timeoutMessage = `Lory did not answer within ${Math.round(this.options.timeoutMs / 1000)}s.`;
 
-    let response: Response;
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Accept: stream ? 'text/event-stream' : 'application/json',
-        'User-Agent': this.options.userAgent,
-      };
-      if (this.options.token) {
-        headers['Authorization'] = `Bearer ${this.options.token}`;
+      let response: Response;
+      try {
+        response = await fetch(this.reviewUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: stream ? 'text/event-stream' : 'application/json',
+            'User-Agent': this.options.userAgent,
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ ...request, stream }),
+          signal: deadline.signal,
+        });
+      } catch (err) {
+        if (signal.aborted) {
+          throw new LoryError('Review cancelled.', 'cancelled');
+        }
+        if (deadline.timedOut()) {
+          throw new LoryError(timeoutMessage, 'transport');
+        }
+        throw new LoryError(`Could not reach ${this.reviewUrl}: ${errorText(err)}`, 'transport');
       }
 
-      response = await fetch(this.reviewUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ ...request, stream }),
-        signal: combined,
-      });
-    } catch (err) {
-      if (signal.aborted) {
-        throw new LoryError('Review cancelled.', 'cancelled');
-      }
-      if (timeout.aborted) {
+      if (response.status === 401) {
         throw new LoryError(
-          `Lory did not answer within ${Math.round(this.options.timeoutMs / 1000)}s.`,
-          'transport'
+          'Your Lorikeet Security access token was rejected, expired, or your subscription is inactive. ' +
+            `Sign in again or run "Lory: Set Access Token", or manage your subscription at ${this.options.baseUrl}.`,
+          'auth'
         );
       }
-      throw new LoryError(`Could not reach ${this.reviewUrl}: ${errorText(err)}`, 'transport');
-    }
+      if (response.status === 429) {
+        const retry = response.headers.get('retry-after');
+        const limit = response.headers.get('x-ratelimit-limit');
+        throw new LoryError(
+          `Lory rate limit exceeded${limit ? ` (${limit}/min)` : ''}.` +
+            `${retry ? ` Retry in ${retry}s.` : ''} Check your usage at ${this.options.baseUrl}.`,
+          'rate-limit',
+          parseRetryAfter(retry)
+        );
+      }
+      if (response.status >= 500) {
+        throw new LoryError(`Lory returned HTTP ${response.status}.`, 'server');
+      }
+      if (!response.ok) {
+        throw new LoryError(`Lory returned HTTP ${response.status}.`, 'protocol');
+      }
 
-    if (response.status === 401) {
-      throw new LoryError(
-        'Your Lorikeet Security access token was rejected, expired, or your subscription is inactive. ' +
-          'Run "Lory: Set Access Token" to update it, or visit https://lorikeetsecurity.com to manage your subscription.',
-        'auth'
-      );
-    }
-    if (response.status === 429) {
-      const retry = response.headers.get('retry-after');
-      const limit = response.headers.get('x-ratelimit-limit');
-      throw new LoryError(
-        `Lory rate limit exceeded${limit ? ` (${limit}/min)` : ''}.` +
-          `${retry ? ` Retry in ${retry}s.` : ''} Check your usage at https://lorikeetsecurity.com.`,
-        'rate-limit'
-      );
-    }
-    if (response.status >= 500) {
-      throw new LoryError(`Lory returned HTTP ${response.status}.`, 'server');
-    }
-    if (!response.ok) {
-      throw new LoryError(`Lory returned HTTP ${response.status}.`, 'protocol');
-    }
+      const contentType = response.headers.get('content-type') ?? '';
 
-    const contentType = response.headers.get('content-type') ?? '';
-
-    // The endpoint falls back to a JSON error body when it rejects a streaming
-    // request, so content-type decides how to read it, not what we asked for.
-    if (stream && contentType.includes('text/event-stream')) {
-      return this.readStream(response, onFinding!, signal);
+      // The endpoint falls back to a JSON error body when it rejects a streaming
+      // request, so content-type decides how to read it, not what we asked for.
+      try {
+        if (stream && contentType.includes('text/event-stream')) {
+          return await this.readStream(response, onFinding!, deadline.signal);
+        }
+        return await this.readJson(response);
+      } catch (err) {
+        if (signal.aborted) {
+          throw new LoryError('Review cancelled.', 'cancelled');
+        }
+        if (deadline.timedOut()) {
+          throw new LoryError(timeoutMessage, 'transport');
+        }
+        if (err instanceof LoryError) {
+          throw err;
+        }
+        throw new LoryError(`The review was interrupted: ${errorText(err)}`, 'transport');
+      }
+    } finally {
+      deadline.dispose();
     }
-    return this.readJson(response);
   }
 
   private async readJson(response: Response): Promise<ReviewResult> {
@@ -185,6 +230,7 @@ export class LoryClient {
     let summary = '';
     let meta: ReviewResult['meta'];
     let streamError: string | null = null;
+    let finished = false;
 
     for await (const event of readSSE(response.body, signal)) {
       if (event.name === 'finding') {
@@ -194,6 +240,7 @@ export class LoryClient {
           onFinding(finding);
         }
       } else if (event.name === 'done') {
+        finished = true;
         const data = (event.data ?? {}) as Record<string, unknown>;
         summary = typeof data['summary'] === 'string' ? data['summary'] : '';
         if (isMeta(data['meta'])) {
@@ -205,8 +252,8 @@ export class LoryClient {
       }
     }
 
-    // readSSE stops quietly when the signal trips, so the distinction between
-    // "cancelled" and "the review ended" is drawn here.
+    // readSSE stops quietly when the signal trips; the caller decides whether
+    // that was a cancellation or the timeout.
     if (signal.aborted) {
       throw new LoryError('Review cancelled.', 'cancelled');
     }
@@ -216,6 +263,11 @@ export class LoryClient {
     // developer their file is clean past the point the stream broke.
     if (streamError) {
       throw new LoryError(streamError, 'server');
+    }
+    // The server always ends a review with `done` or `error`. A stream that
+    // simply stops was cut off, and its findings are an incomplete prefix.
+    if (!finished) {
+      throw new LoryError('The review stream ended before Lory finished.', 'transport');
     }
 
     return { findings, summary, ...(meta ? { meta } : {}) };
@@ -227,26 +279,49 @@ function isMeta(value: unknown): value is ReviewResult['meta'] & object {
 }
 
 /**
- * Combine abort signals.
+ * Combine the caller's signal with a deadline.
  *
  * `AbortSignal.any` landed in Node 20 and the extension targets Node 18, so
- * this is the portable equivalent.
+ * this is the portable equivalent. `dispose` detaches the listener and clears
+ * the timer as soon as the request settles, instead of leaving both attached
+ * for the full timeout.
  */
-function anySignal(signals: AbortSignal[]): AbortSignal {
+function withTimeout(
+  signal: AbortSignal,
+  timeoutMs: number
+): { signal: AbortSignal; timedOut(): boolean; dispose(): void } {
   const controller = new AbortController();
+  let expired = false;
   const abort = () => controller.abort();
+  const timer = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, timeoutMs);
 
-  for (const signal of signals) {
-    if (signal.aborted) {
-      controller.abort();
-      break;
-    }
+  if (signal.aborted) {
+    controller.abort();
+  } else {
     signal.addEventListener('abort', abort, { once: true });
   }
 
-  return controller.signal;
+  return {
+    signal: controller.signal,
+    timedOut: () => expired,
+    dispose: () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+    },
+  };
 }
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Retry-After as whole seconds (delta form only; dates are rare here). */
+export function parseRetryAfter(value: string | null): number | undefined {
+  if (value === null || !/^\s*\d+\s*$/.test(value)) {
+    return undefined;
+  }
+  return Number(value.trim());
 }

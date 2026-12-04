@@ -124,7 +124,11 @@ export interface AccountInfo {
   userEmail?: string | undefined;
   companyName?: string | undefined;
   companyId?: string | undefined;
+  /** Legacy field from 1.1.0; no longer written. */
   tier?: string | undefined;
+  /** How the stored token was obtained. */
+  authMethod?: 'oauth' | 'token' | undefined;
+  /** Legacy field from 1.1.0; no longer written (the token lives in its own secret). */
   token?: string | undefined;
   authenticatedAt?: string | undefined;
 }
@@ -138,3 +142,20 @@ export interface WorkspaceScanSummary {
   errors: number;
 }
 
+
+/**
+ * True for a finding object handed back to a command (by a quick fix or the
+ * tree). Checks shape only; it is the same object the analyzer stored.
+ */
+export function isFinding(value: unknown): value is Finding {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.title === 'string' &&
+    typeof v.line === 'number' &&
+    isSeverity(v.severity) &&
+    isConfidence(v.confidence)
+  );
+}

@@ -12,6 +12,7 @@ import {
   renderAuthPage,
   safeEqual,
   exchangeOAuthCode,
+  fetchUserInfo,
 } from './pkce.ts';
 
 export interface SSOLoginOptions {
@@ -32,9 +33,11 @@ export interface SSOLoginResult {
  *
  * 1. Spawns an ephemeral HTTP listener on 127.0.0.1 (default port 54321 with fallback).
  * 2. Opens the browser to Lorikeet Talon OAuth authorize endpoint with PKCE + state.
- * 3. Catches callback redirect, sends a branded success page to the browser.
- * 4. Exchanges the auth code for a scoped access token (`lkmcp_...`).
- * 5. Saves the token and account profile securely into SecretStorage.
+ * 3. Catches the callback redirect and validates `state`.
+ * 4. Exchanges the auth code for a scoped access token (`lkmcp_...`) and a
+ *    rotating refresh token, and only then answers the browser.
+ * 5. Saves the tokens and account profile securely into SecretStorage.
+ *    Nothing is stored when the exchange fails.
  */
 export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult> {
   const { baseUrl, tokenStore, log, preferredPort = DEFAULT_SSO_PORT } = options;
@@ -55,6 +58,7 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
         let server: http.Server | null = null;
         let timeoutHandle: NodeJS.Timeout | null = null;
         let resolved = false;
+        let handling = false;
 
         const cleanup = () => {
           if (timeoutHandle) {
@@ -64,6 +68,9 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
           if (server) {
             try {
               server.close();
+              // close() only stops new connections; a browser keep-alive socket
+              // would otherwise hold the loopback port open.
+              server.closeAllConnections?.();
             } catch {
               // Ignore close error
             }
@@ -92,6 +99,11 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
 
         server = http.createServer(async (req, res) => {
           try {
+            if (req.method !== 'GET') {
+              res.writeHead(405, { Allow: 'GET', Connection: 'close' });
+              res.end();
+              return;
+            }
             const reqUrl = new URL(req.url || '/', `http://127.0.0.1`);
             if (reqUrl.pathname !== '/callback') {
               res.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -99,11 +111,14 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
               return;
             }
 
-            const send = (status: number, success: boolean, message: string) => {
-              const page = renderAuthPage(success, message);
-              res.writeHead(status, page.headers);
-              res.end(page.body);
-            };
+            const send = (status: number, success: boolean, message: string) =>
+              new Promise<void>((done) => {
+                const page = renderAuthPage(success, message);
+                res.writeHead(status, page.headers);
+                // Resolve once the page is flushed, so closing the server
+                // afterwards cannot cut the response short.
+                res.end(page.body, () => done());
+              });
 
             // Validate state before looking at anything else in the query: a
             // request without the exact state this login generated did not come
@@ -112,68 +127,80 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
             const incomingState = reqUrl.searchParams.get('state');
             if (!incomingState || !safeEqual(incomingState, state)) {
               log?.warn('Ignored OAuth callback with a missing or mismatched state parameter.');
-              send(400, false, 'This sign-in link is invalid or has expired. Start the sign-in again from VS Code.');
+              await send(400, false, 'This sign-in link is invalid or has expired. Start the sign-in again from VS Code.');
               return;
             }
 
             const code = reqUrl.searchParams.get('code');
-            const token = reqUrl.searchParams.get('token') || reqUrl.searchParams.get('access_token');
-            const ssoToken = reqUrl.searchParams.get('sso_token');
             const authError = reqUrl.searchParams.get('error');
 
             if (authError) {
-              send(400, false, 'Sign-in was denied or failed. Return to VS Code for details.');
-              const code = /^[a-z_]{1,64}$/.test(authError) ? authError : 'authorization_error';
-              finish({ success: false, error: `Authorization server returned ${code}.` });
+              await send(400, false, 'Sign-in was denied or failed. Return to VS Code for details.');
+              const errCode = /^[a-z_]{1,64}$/.test(authError) ? authError : 'authorization_error';
+              finish({ success: false, error: `Authorization server returned ${errCode}.` });
               return;
             }
 
-            const rawAuth = code || token || ssoToken;
-            if (!rawAuth) {
-              send(400, false, 'Missing authorization code.');
+            // Only the authorization-code flow is accepted. A bearer token in a
+            // URL would land in browser history and could be planted by anyone
+            // who can make the browser load this page.
+            if (!code) {
+              await send(400, false, 'Missing authorization code.');
               finish({ success: false, error: 'No authorization credentials returned from SSO' });
               return;
             }
 
-            // Render success page to the browser
-            send(200, true, 'Authentication successful! You can close this window and return to VS Code.');
+            if (handling || resolved) {
+              await send(409, false, 'This sign-in has already been handled. Return to VS Code.');
+              return;
+            }
+            handling = true;
 
             progress.report({ message: 'Exchanging authorization code for access token...' });
+            const redirectUri = `http://127.0.0.1:${actualPort}/callback`;
+            const tokens = await exchangeOAuthCode(baseUrl, code, redirectUri, pkce.verifier, (msg) =>
+              log?.error(msg)
+            );
 
-            let accessToken = rawAuth;
-            let userEmail: string | undefined;
-            let companyName: string | undefined;
-            let companyId: string | undefined;
+            if (!tokens) {
+              await send(400, false, 'Sign-in could not be completed. Return to VS Code and try again.');
+              finish({
+                success: false,
+                error: 'The sign-in server did not issue an access token. See the Lory log for details.',
+              });
+              return;
+            }
 
-            if (code) {
-              // Exchange code for token
-              const redirectUri = `http://127.0.0.1:${actualPort}/callback`;
-              const exchangeResult = await exchangeOAuthCode(
-                baseUrl,
-                code,
-                redirectUri,
-                pkce.verifier,
-                (msg) => log?.error(msg)
-              );
-              if (exchangeResult) {
-                accessToken = exchangeResult.accessToken;
-                userEmail = exchangeResult.userEmail;
-                companyName = exchangeResult.companyName;
-                companyId = exchangeResult.companyId;
+            let { userEmail, companyName, companyId } = tokens;
+            if (!userEmail || !companyName) {
+              const info = await fetchUserInfo(baseUrl, tokens.accessToken);
+              if (info.ok) {
+                userEmail = userEmail ?? info.info.userEmail;
+                companyName = companyName ?? info.info.companyName;
+                companyId = companyId ?? info.info.companyId;
               }
             }
 
             const account: AccountInfo = {
-              userEmail: userEmail || 'authenticated-user@lorikeetsecurity.com',
-              companyName: companyName || 'Lorikeet Security Organization',
+              userEmail,
+              companyName,
               companyId,
-              tier: 'subscription',
-              token: accessToken,
+              authMethod: 'oauth',
               authenticatedAt: new Date().toISOString(),
             };
 
-            await tokenStore.setToken(accessToken, account);
-            log?.info(`SSO authentication successful for ${account.userEmail} (${account.companyName})`);
+            await tokenStore.setToken(
+              tokens.accessToken,
+              account,
+              tokens.refreshToken
+                ? { refreshToken: tokens.refreshToken, expiresAt: tokens.expiresAt }
+                : undefined
+            );
+            log?.info(
+              `SSO authentication successful for ${account.userEmail ?? 'unknown user'}` +
+                (account.companyName ? ` (${account.companyName})` : '')
+            );
+            await send(200, true, 'Authentication successful! You can close this window and return to VS Code.');
             finish({ success: true, account });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);

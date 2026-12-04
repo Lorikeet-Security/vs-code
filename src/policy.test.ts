@@ -18,6 +18,7 @@ custom/pattern/**
     '**/node_modules/**',
     '**/*.tmp',
     'secrets.env',
+    'secrets.env/**',
     'custom/pattern/**',
   ]);
 });

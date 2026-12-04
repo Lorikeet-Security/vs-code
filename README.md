@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/status-production-20c997" alt="production">
-  <img src="https://img.shields.io/badge/release-v1.1.0-ba5663" alt="v1.1.0">
+  <img src="https://img.shields.io/badge/release-v1.2.0-ba5663" alt="v1.2.0">
   <img src="https://img.shields.io/badge/vscode-%5E1.85-007acc" alt="vscode ^1.85">
   <img src="https://img.shields.io/badge/license-MIT-20c997" alt="MIT">
 </p>
@@ -49,12 +49,15 @@ ext install LorikeetSecurity.lory
 
 ### Activation & Authentication
 
-Lory requires an active Lorikeet Security subscription or API access token (`lkmcp_...`).
+Lory requires an active Lorikeet Security subscription. Every review is authenticated;
+there is no anonymous mode.
 
 1. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`).
-2. Run **`Lory: Set Access Token`**.
-3. Paste your access token from your [Lorikeet Security MCP Settings](https://lorikeetsecurity.com/talon/dashboard/mcp).
-4. If you don't have a token, subscribe or manage your plan at [Lorikeet Pricing](https://lorikeetsecurity.com/pricing).
+2. Run **`Lory: Sign In via Lorikeet SSO`**, or **`Lory: Set Access Token`** and paste an
+   `lkmcp_...` token from your [Lorikeet Security MCP Settings](https://lorikeetsecurity.com/talon/dashboard/mcp).
+3. If you don't have a subscription, see [Lorikeet Pricing](https://lorikeetsecurity.com/pricing).
+
+The **Get started with Lory** walkthrough (Help > Get Started) covers the same steps.
 
 ## How it works
 
@@ -93,25 +96,30 @@ request, and neither does switching tabs and back.
 |---|---|
 | **Activity Bar** | Click the **Lory Security** icon in the Activity Bar to browse open findings, scanned assets, and account status. |
 | **Workspace Scan** | Run `Lory: Scan Workspace for Security Vulnerabilities` from the Command Palette or the Activity Bar toolbar. |
+| **Changed files** | `Lory: Scan Uncommitted Changes` reviews the files Git reports as staged, modified, or untracked. |
+| **Files and folders** | Right-click in the Explorer, then *Scan with Lory*. Folders are scanned recursively. |
 | **See a finding** | Hover the squiggle, check the Problems panel, or navigate via the Lory Security TreeView. |
 | **Preview a fix** | `Ctrl/Cmd + .` on the line, then *Lory: preview fix diff*. Opens side-by-side comparison before applying. |
-| **Apply a fix** | `Ctrl/Cmd + .`, then *Lory: apply fix*. |
-| **Understand it** | `Ctrl/Cmd + .`, then *Lory: explain*. Opens the full write-up with the CWE reference. |
-| **Report False Positive** | `Ctrl/Cmd + .`, then *Lory: report false positive*. Submits rationale directly to the triage queue. |
+| **Apply a fix** | `Ctrl/Cmd + .`, then *Lory: apply fix*. Lory first checks the code still matches what it reviewed; if you have edited it since, it asks you to scan again instead of overwriting the wrong lines. |
+| **Understand it** | `Ctrl/Cmd + .`, then *Lory: explain*. Opens the full write-up with the CWE reference and buttons to apply, preview, or ignore. |
+| **Mark as false positive** | `Ctrl/Cmd + .`, then *Lory: mark as false positive*. Adds a `lory-ignore` comment recording your reason. Nothing is sent to Lorikeet; *Copy Details* puts a plain-text summary (no code) on your clipboard if you want to pass it on. |
 | **Silence it** | `Ctrl/Cmd + .`, then *Lory: ignore this finding*. Inserts a `lory-ignore` comment. |
 | **Review a fragment** | Select the lines, right click, *Lory: Scan Selection*. Use this on files too large to review whole. |
 
 ### Dedicated Activity Bar (Lory Security)
 
 Lory features a dedicated Activity Bar view container with three specialized trees:
-- **Open Findings**: Categorized by severity (**Critical**, **High**, **Medium**, **Low**, **Info**). Click any finding to jump directly to the target line in the editor.
-- **Scanned Assets & Files**: Real-time project inventory showing review state (**Clean ✓** or count of vulnerabilities).
-- **Account & Subscription**: Real-time authentication status, organization profile, active tier, and one-click actions.
+- **Open Findings**: Categorized by severity (**Critical**, **High**, **Medium**, **Low**, **Info**), with the total on the Activity Bar badge. Click any finding to jump to it. Findings stay listed when you close the file.
+- **Scanned Assets & Files**: Each reviewed file and its state: **Clean**, a finding count, or **Scan failed**. A file is only shown as Clean when its review actually completed.
+- **Account & Subscription**: Sign-in status and the email, organization, and plan the server reports for your token.
 
 ### Repository Policies (`.loryignore` and `.lorikeet.json`)
 
-Lory automatically honors policy files committed to your workspace root:
-- **`.loryignore`**: Specify file patterns to exclude from reviews (using `.gitignore` syntax with `#` comments and globs).
+Lory honors policy files committed at the root of each workspace folder. In a multi-root
+workspace each folder's files apply only to that folder. Edits take effect immediately.
+- **`.loryignore`**: Patterns to exclude from reviews, in `.gitignore` syntax: `#` comments,
+  globs, `dir/` for directories, `/path` anchored to the folder root, bare names matching at
+  any depth, and `!pattern` to re-include something an earlier line excluded.
 - **`.lorikeet.json`**: Mirror team CLI configurations across developers:
   ```json
   {
@@ -125,8 +133,8 @@ Lory automatically honors policy files committed to your workspace root:
 ### Authentication & Single Sign-On (SSO)
 
 Lory connects to your active Lorikeet Security subscription using secure loopback OAuth 2.1 or access tokens:
-- **One-Click In-IDE Sign In**: Run **`Lory: Sign In via Lorikeet SSO`**. Spawns a local loopback server (`127.0.0.1:54321`), opens your browser to authorize Talon SSO, and saves your token automatically.
-- **Manual Token Entry**: Run **`Lory: Set Access Token`** and paste an `lkmcp_...` token issued from your [MCP Server Settings](https://lorikeetsecurity.com/talon/dashboard/mcp).
+- **One-Click In-IDE Sign In**: Run **`Lory: Sign In via Lorikeet SSO`**. Spawns a local loopback server (`127.0.0.1:54321`), opens your browser to authorize Talon SSO, and saves the session. SSO access tokens last an hour; Lory renews them in the background with the refresh token, so you stay signed in.
+- **Manual Token Entry**: Run **`Lory: Set Access Token`** and paste an `lkmcp_...` token issued from your [MCP Server Settings](https://lorikeetsecurity.com/talon/dashboard/mcp). Lory checks the token with the server before saving it.
 - **Secure SecretStorage**: Tokens and credentials are stored in VS Code's encrypted OS keychain, never written in plaintext `settings.json`.
 
 ### Ignore comments
@@ -138,7 +146,8 @@ db.query(`SELECT * FROM t WHERE kind='${KIND}'`);
 
 `lory-ignore` and `lory-ignore-next-line` both silence the following line, and either
 also works at the end of the offending line. `lory-ignore-file` anywhere in the first 20
-lines skips the whole file.
+lines skips the whole file. Adding or removing a comment updates the squiggles straight
+away, whatever `lory.scanOn` is set to.
 
 ## Settings
 
@@ -151,8 +160,9 @@ lines skips the whole file.
 | `lory.minimumConfidence` | `low` | Set to `high` to see only defects visible in the reviewed lines. |
 | `lory.languages` | 25 languages | Which language ids get reviewed. |
 | `lory.exclude` | deps, builds, minified | Globs that are never sent. |
-| `lory.maxFileLines` | `1500` | Files longer than this are skipped; scan a selection instead. |
+| `lory.maxFileLines` | `1500` | Files longer than this are skipped; scan a selection instead. Files over 64 KB are skipped too (the server's limit). |
 | `lory.stream` | `true` | Render findings as they arrive. |
+| `lory.timeoutMs` | `60000` | Give up on a review after this long, in milliseconds (5,000 to 180,000). |
 | `lory.baseUrl` | lorikeetsecurity.com | Point at a self-hosted instance. |
 
 `lory.scanOn`, the filters, `lory.languages`, and `lory.exclude` are all resource-scoped,
@@ -161,17 +171,20 @@ so a monorepo can review its services and ignore its generated clients.
 ## What leaves your machine
 
 **Reviewing code means uploading it.** The extension asks before the first review and
-does nothing until you agree. `Lory: Reset Code-Sharing Consent` revokes it.
+does nothing until you agree. `Lory: Reset Code-Sharing Consent` revokes it. In a
+workspace you have not trusted, Lory does not review automatically, and batch scans ask
+for confirmation first.
 
 Sent, per review:
 
 - the text of the file or selection being reviewed
 - its **base** filename, never its path
 - its language id
+- your access token, which identifies your account and subscription
 
-Not sent, ever: any other file, your repository, its git history, its remotes, your
-credentials, or your workspace layout. The extension reads no file you do not have open,
-and the request carries no identifier tying it to you or your machine.
+Not sent, ever: any other file, your repository, its git history, its remotes, other
+credentials, or your workspace layout. Automatic reviews read only files you have open;
+batch scans read the files you asked them to scan.
 
 Nothing is retained after the review returns. If a path must never be uploaded, put it in
 `lory.exclude` and it is skipped before any request is built.
@@ -188,9 +201,9 @@ not prove exploitability, and a clean file is not a certified one. For an actual
 assessment, Lorikeet runs [penetration tests](https://lorikeetsecurity.com) that a human
 reviews and signs.
 
-**Requests are rate limited.** Thirty a minute anonymously, keyed to your IP — generous
-for one developer and tight for a team behind one egress address. If you hit it, raise
-`lory.debounceMs`, switch `lory.scanOn` to `save`, or add a token (below).
+**Requests are rate limited per access token**, according to your plan. If you hit the
+limit, raise `lory.debounceMs` or switch `lory.scanOn` to `save`. Batch scans pause and
+resume when the server asks them to wait.
 
 ## Authentication & Subscription Plans
 
@@ -219,8 +232,20 @@ npm test           # node --test, no editor required
 npm run package    # produces lory-<version>.vsix
 ```
 
-The logic worth testing is deliberately free of `vscode` imports — [src/glob.ts](src/glob.ts),
-[src/sse.ts](src/sse.ts), and [src/types.ts](src/types.ts) — so the suite runs on plain Node.
+`npm test` runs every `src/*.test.ts` on plain Node; no editor is needed and no request
+leaves the machine:
+
+| | |
+|---|---|
+| [src/client.test.ts](src/client.test.ts) | Review client against a local HTTP server |
+| [src/glob.test.ts](src/glob.test.ts) | Exclusion matching |
+| [src/pkce.test.ts](src/pkce.test.ts) | PKCE and the SSO callback page |
+| [src/policy.test.ts](src/policy.test.ts) | `.loryignore` and `.lorikeet.json` parsing |
+| [src/sse.test.ts](src/sse.test.ts) | Server-sent event parsing |
+| [src/types.test.ts](src/types.test.ts) | Finding validation |
+| [src/qa-regression.test.ts](src/qa-regression.test.ts) | Protocol and parser edge cases |
+| [src/qa-fixes.test.ts](src/qa-fixes.test.ts) | Regression tests for the pure-module fixes in 1.2.0 |
+| [src/qa-modules.test.ts](src/qa-modules.test.ts) | Every `vscode`-dependent module, against an in-process mock of the VS Code API |
 
 | | |
 |---|---|
@@ -232,11 +257,13 @@ The logic worth testing is deliberately free of `vscode` imports — [src/glob.t
 | [src/pkce.ts](src/pkce.ts) | RFC 7636 PKCE generator, CSRF state, and token exchange |
 | [src/policy.ts](src/policy.ts) | .loryignore and .lorikeet.json policy parsers |
 | [src/policyStore.ts](src/policyStore.ts) | Workspace policy file watcher and cache |
-| [src/diff.ts](src/diff.ts) | Interactive side-by-side fix diff preview and triage reporter |
+| [src/diff.ts](src/diff.ts) | Fix diff preview, verified fix application, local false-positive suppression |
+| [src/explain.ts](src/explain.ts) | Explain Finding webview panel ([src/explainHtml.ts](src/explainHtml.ts) renders it) |
+| [src/lines.ts](src/lines.ts) | Moving findings with edits and verifying reviewed code before a fix |
 | [src/client.ts](src/client.ts) | HTTP and streaming against the review endpoint |
 | [src/sse.ts](src/sse.ts) | Server-sent event parsing |
 | [src/diagnostics.ts](src/diagnostics.ts) | Findings to diagnostics, anchoring, suppression |
-| [src/actions.ts](src/actions.ts) | Code actions: quick fixes, diff preview, FP report |
+| [src/actions.ts](src/actions.ts) | Code actions: quick fixes, diff preview, ignore, false positive |
 | [src/config.ts](src/config.ts) | Settings, filters, scan eligibility, policy integration |
 | [src/glob.ts](src/glob.ts) | Exclusion matching |
 

@@ -154,7 +154,7 @@ test('exchangeOAuthCode returns null and logs on HTTP error or missing access_to
     (m) => errors.push(m)
   );
   assert.equal(badStatus, null);
-  assert.match(errors[0] ?? '', /HTTP 400/);
+  assert.match(errors[0] ?? '', /returned 400 \(invalid_grant\)/);
 
   oauthHandler = () => ({ status: 200, body: '{"token_type":"Bearer"}' });
   const missingToken = await exchangeOAuthCode(
@@ -165,7 +165,7 @@ test('exchangeOAuthCode returns null and logs on HTTP error or missing access_to
     (m) => errors.push(m)
   );
   assert.equal(missingToken, null);
-  assert.match(errors[1] ?? '', /did not return access_token/);
+  assert.match(errors[1] ?? '', /did not return a valid access_token/);
 });
 
 test('exchangeOAuthCode returns null on unreachable host', async () => {
@@ -185,7 +185,7 @@ test('exchangeOAuthCode returns null on unreachable host', async () => {
 
 test('parseLoryIgnore handles CRLF, indented comments, and trailing slashes', () => {
   const patterns = parseLoryIgnore('  # indented comment\r\n  build/  \r\n/root-only.ts\r\nnested/dir/*.js\r\n');
-  assert.deepEqual(patterns, ['**/build/**', 'root-only.ts', 'nested/dir/*.js']);
+  assert.deepEqual(patterns, ['**/build/**', 'root-only.ts', 'root-only.ts/**', 'nested/dir/*.js']);
 });
 
 test('parseLorikeetJson handles malformed JSON and keeps valid partial fields', () => {
@@ -224,7 +224,6 @@ test(
 
 test(
   'LoryClient.review wraps mid-stream read timeouts in LoryError instead of raw TimeoutError',
-  { skip: 'Known bug: src/client.ts readStream does not wrap readSSE errors or check timeout signal' },
   async () => {
     const slowServer = createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });

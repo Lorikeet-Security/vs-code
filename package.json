@@ -62,6 +62,17 @@
         "category": "Lory"
       },
       {
+        "command": "lory.scanChanged",
+        "title": "Scan Uncommitted Changes",
+        "category": "Lory",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "lory.scanExplorer",
+        "title": "Scan with Lory",
+        "category": "Lory"
+      },
+      {
         "command": "lory.clearFile",
         "title": "Clear Findings in Active File",
         "category": "Lory"
@@ -134,7 +145,7 @@
       },
       {
         "command": "lory.reportFalsePositive",
-        "title": "Report False Positive",
+        "title": "Mark as False Positive (Ignore Here)",
         "category": "Lory",
         "icon": "$(feedback)"
       },
@@ -156,7 +167,7 @@
         {
           "id": "lory-security",
           "title": "Lory Security",
-          "icon": "images/icon.png"
+          "icon": "images/activitybar.svg"
         }
       ]
     },
@@ -195,6 +206,11 @@
         {
           "command": "lory.scanWorkspace",
           "when": "view == lory.findingsView || view == lory.assetsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "lory.scanChanged",
+          "when": "view == lory.findingsView",
           "group": "navigation@1"
         },
         {
@@ -260,6 +276,16 @@
         {
           "command": "lory.scanAsset",
           "when": "false"
+        },
+        {
+          "command": "lory.scanExplorer",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "lory.scanExplorer",
+          "group": "7_lory@1"
         }
       ]
     },
@@ -403,7 +429,76 @@
           "scope": "resource"
         }
       }
-    }
+    },
+    "viewsWelcome": [
+      {
+        "view": "lory.findingsView",
+        "when": "!lory.signedIn",
+        "contents": "Lory needs a Lorikeet Security subscription to review code.\n[Sign In with SSO](command:lory.login)\n[Set Access Token](command:lory.setToken)\nNo subscription yet? [View plans](command:lory.subscribe)."
+      },
+      {
+        "view": "lory.findingsView",
+        "when": "lory.signedIn",
+        "contents": "No open findings.\n[Scan Workspace](command:lory.scanWorkspace)\n[Scan Uncommitted Changes](command:lory.scanChanged)\nLory also reviews files as you edit them. [Getting started](command:workbench.action.openWalkthrough?%22LorikeetSecurity.lory%23lory.gettingStarted%22)"
+      },
+      {
+        "view": "lory.assetsView",
+        "contents": "No files reviewed yet. Open a file, or scan the whole workspace.\n[Scan Workspace](command:lory.scanWorkspace)"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "lory.gettingStarted",
+        "title": "Get started with Lory",
+        "description": "Sign in, review your code, and act on findings.",
+        "steps": [
+          {
+            "id": "signIn",
+            "title": "Sign in to Lorikeet Security",
+            "description": "Connect your subscription so Lory can review code.\n[Sign In with SSO](command:lory.login)\n[Set Access Token](command:lory.setToken)",
+            "media": {
+              "markdown": "media/walkthrough/sign-in.md"
+            },
+            "completionEvents": [
+              "onContext:lory.signedIn"
+            ]
+          },
+          {
+            "id": "scan",
+            "title": "Review your code",
+            "description": "Lory reviews files as you edit them. You can also scan whatever you choose.\n[Scan Uncommitted Changes](command:lory.scanChanged)",
+            "media": {
+              "markdown": "media/walkthrough/scan.md"
+            },
+            "completionEvents": [
+              "onCommand:lory.scanFile",
+              "onCommand:lory.scanChanged",
+              "onCommand:lory.scanWorkspace",
+              "onCommand:lory.scanExplorer"
+            ]
+          },
+          {
+            "id": "findings",
+            "title": "Act on findings",
+            "description": "Explain, fix, or ignore findings from the editor or the Lory view.\n[Open Lory view](command:lory.findingsView.focus)",
+            "media": {
+              "markdown": "media/walkthrough/findings.md"
+            },
+            "completionEvents": [
+              "onView:lory.findingsView"
+            ]
+          },
+          {
+            "id": "policy",
+            "title": "Share settings with your team",
+            "description": "Commit a .loryignore or .lorikeet.json to set exclusions and thresholds for everyone.",
+            "media": {
+              "markdown": "media/walkthrough/policy.md"
+            }
+          }
+        ]
+      }
+    ]
   },
   "scripts": {
     "vscode:prepublish": "npm run check && npm run build -- --minify",
@@ -427,5 +522,12 @@
   },
   "allowScripts": {
     "esbuild@0.20.2": true
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In an untrusted workspace Lory does not review code automatically. Scans you start yourself still work, and batch scans ask first."
+    },
+    "virtualWorkspaces": false
   }
 }

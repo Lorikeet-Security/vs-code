@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import * as vscode from 'vscode';
 
 import { type LoryClient, LoryError } from './client.ts';
-import { passesFilter, readConfig, scanBlocker, type LoryConfig } from './config.ts';
+import { isExcluded, passesFilter, readConfig, scanBlocker, type LoryConfig } from './config.ts';
 import { anchor, isSuppressed, toDiagnostic, type AnchoredFinding } from './diagnostics.ts';
 import type { ConsentGate } from './consent.ts';
+import { locateSnapshot, shiftSpanAll, sliceLines, type LineChange } from './lines.ts';
 import type { TokenStore } from './token.ts';
 import { SEVERITY_RANK, type Finding, type ReviewRequest } from './types.ts';
 
@@ -17,12 +18,19 @@ export interface ScanRequest {
 }
 
 export interface ScanState {
-  status: 'idle' | 'scanning' | 'error' | 'needs-consent' | 'needs-token';
+  status: 'idle' | 'scanning' | 'error' | 'needs-consent' | 'needs-token' | 'untrusted';
   message?: string;
   counts: Record<string, number>;
 }
 
 type StateListener = (state: ScanState) => void;
+
+/** Where a finding's code currently is, verified against the reviewed text. */
+export interface LocatedFinding {
+  /** 0-based first and last line to replace. */
+  startLine: number;
+  endLine: number;
+}
 
 /**
  * Owns the review lifecycle: when to scan, what to send, what to keep.
@@ -30,6 +38,11 @@ type StateListener = (state: ScanState) => void;
  * One in-flight review per document. A new edit aborts the old request rather
  * than racing it, because the old answer is already anchored to line numbers
  * that have moved.
+ *
+ * Findings are kept per URI independent of whether the document is open, so
+ * closing a tab (or VS Code closing a document a workspace scan opened in the
+ * background) does not lose them. They are cleared by the Clear commands, by a
+ * rescan, or when the file stops being eligible for review.
  */
 export class Analyzer implements vscode.Disposable {
   private readonly diagnostics: vscode.DiagnosticCollection;
@@ -37,9 +50,17 @@ export class Analyzer implements vscode.Disposable {
   private readonly inflight = new Map<string, AbortController>();
   /** Document key -> content hash of the last completed review. */
   private readonly reviewed = new Map<string, string>();
-  /** Document key -> findings currently displayed, for the code action provider. */
+  /** Document key -> every finding from the last review, before filtering. */
+  private readonly raw = new Map<string, Finding[]>();
+  /** Document key -> findings currently displayed. */
   private readonly anchored = new Map<string, AnchoredFinding[]>();
+  /** The reviewed source lines behind each finding, for verifying fixes. */
+  private readonly snapshots = new WeakMap<Finding, string>();
   private readonly scannedFiles = new Set<string>();
+  /** Document key -> why its last workspace scan failed. */
+  private readonly failedFiles = new Map<string, string>();
+  /** Document key -> last review error, shown when that document is active. */
+  private readonly errors = new Map<string, string>();
   private readonly listeners = new Set<StateListener>();
   private readonly onFindingsChangedEmitter = new vscode.EventEmitter<void>();
   /** Fires whenever any finding is added, updated, or cleared. */
@@ -67,10 +88,15 @@ export class Analyzer implements vscode.Disposable {
     return this.anchored.get(key(document)) ?? [];
   }
 
+  /** Automatic reviews never upload code from a workspace the user has not trusted. */
+  private trusted(): boolean {
+    return vscode.workspace.isTrusted !== false;
+  }
+
   /** Queue a debounced review. Called on every keystroke, so it must stay cheap. */
   schedule(document: vscode.TextDocument): void {
     const config = readConfig(document.uri);
-    if (config.scanOn !== 'type' || scanBlocker(document, config) !== null) {
+    if (config.scanOn !== 'type' || !this.trusted() || scanBlocker(document, config) !== null) {
       return;
     }
 
@@ -99,7 +125,12 @@ export class Analyzer implements vscode.Disposable {
     const { document, range, explicit = false } = request;
     const config = readConfig(document.uri);
 
-    const blocker = scanBlocker(document, config);
+    if (!explicit && !this.trusted()) {
+      this.refreshState(this.activeDocument());
+      return;
+    }
+
+    const blocker = scanBlocker(document, config, range);
     if (blocker) {
       if (explicit) {
         void vscode.window.showInformationMessage(blocker);
@@ -116,26 +147,23 @@ export class Analyzer implements vscode.Disposable {
       if (explicit) {
         const choice = await vscode.window.showInformationMessage(
           'Lory requires an active Lorikeet Security access token to review code.',
+          'Sign In with SSO',
           'Set Access Token',
           'Get Token / Subscribe'
         );
-        if (choice === 'Set Access Token') {
+        if (choice === 'Sign In with SSO') {
+          await vscode.commands.executeCommand('lory.login');
+        } else if (choice === 'Set Access Token') {
           await this.tokens.prompt();
         } else if (choice === 'Get Token / Subscribe') {
-          await vscode.env.openExternal(
-            vscode.Uri.parse('https://lorikeetsecurity.com/pricing')
-          );
+          await vscode.env.openExternal(vscode.Uri.parse(`${config.baseUrl}/pricing`));
         }
       }
       return;
     }
 
     if (!(await this.consent.ensure(!explicit))) {
-      this.publishState({
-        status: 'needs-consent',
-        message: 'Lory needs permission to send code for review.',
-        counts: {},
-      });
+      this.refreshState(this.activeDocument());
       return;
     }
 
@@ -163,7 +191,9 @@ export class Analyzer implements vscode.Disposable {
     // document changes underneath, the results are dropped rather than applied
     // to lines that no longer hold the reviewed code.
     const version = document.version;
+    const previous = this.raw.get(id);
     const collected: Finding[] = [];
+    let streamedAny = false;
     const payload: ReviewRequest = {
       code: text,
       language: document.languageId,
@@ -172,7 +202,7 @@ export class Analyzer implements vscode.Disposable {
       stream: config.stream,
     };
 
-    this.publishState({ status: 'scanning', counts: this.state.counts });
+    this.refreshState(this.activeDocument());
     this.log.info(
       `Reviewing ${payload.filename} (${document.languageId}, ` +
         `lines ${startLine}-${startLine + text.split('\n').length - 1})`
@@ -184,8 +214,10 @@ export class Analyzer implements vscode.Disposable {
         controller.signal,
         config.stream
           ? (finding) => {
+              this.snapshot(finding, text, startLine);
               collected.push(finding);
-              if (document.version === version) {
+              if (document.version === version && !controller.signal.aborted) {
+                streamedAny = true;
                 this.render(document, collected, config);
               }
             }
@@ -200,7 +232,12 @@ export class Analyzer implements vscode.Disposable {
         return;
       }
 
+      for (const finding of result.findings) {
+        this.snapshot(finding, text, startLine);
+      }
       this.reviewed.set(id, hash);
+      this.errors.delete(id);
+      this.failedFiles.delete(id);
       this.render(document, result.findings, config);
       this.log.info(
         `${result.findings.length} finding(s) in ${payload.filename}. ${result.summary}` +
@@ -208,19 +245,40 @@ export class Analyzer implements vscode.Disposable {
       );
       // A review got through, so whatever was previously broken is not any more.
       this.warned.clear();
-      this.publishState({ status: 'idle', counts: this.countsFor(document) });
     } catch (err) {
       if (err instanceof LoryError && err.kind === 'cancelled') {
         return;
       }
+      // A failed stream leaves a prefix of the review on screen, which reads as
+      // "clean past this point". Put back what was shown before the review.
+      if (streamedAny) {
+        if (previous && document.version === version) {
+          this.render(document, previous, config);
+        } else {
+          this.removeKey(id, document.uri);
+        }
+      }
       const message = err instanceof Error ? err.message : String(err);
       this.log.error(`Review failed: ${message}`);
-      this.publishState({ status: 'error', message, counts: this.state.counts });
+      this.errors.set(id, message);
       this.warn(err, explicit);
     } finally {
       if (this.inflight.get(id) === controller) {
         this.inflight.delete(id);
       }
+      this.refreshState(this.activeDocument());
+    }
+  }
+
+  /** Remember the reviewed lines behind a finding. */
+  private snapshot(finding: Finding, text: string, startLine: number): void {
+    const lines = sliceLines(
+      text,
+      finding.line - startLine + 1,
+      (finding.end_line ?? finding.line) - startLine + 1
+    );
+    if (lines !== null) {
+      this.snapshots.set(finding, lines);
     }
   }
 
@@ -237,6 +295,9 @@ export class Analyzer implements vscode.Disposable {
       return;
     }
     if (err.kind !== 'rate-limit' && err.kind !== 'auth') {
+      if (explicit) {
+        void vscode.window.showErrorMessage(`Lory review failed: ${err.message}`);
+      }
       return;
     }
     // An explicit scan always answers, even if the same warning was already
@@ -246,12 +307,15 @@ export class Analyzer implements vscode.Disposable {
     }
     this.warned.add(err.kind);
 
+    const signIn = 'Sign In';
     const setToken = 'Set token';
     void vscode.window
-      .showWarningMessage(err.message, ...(err.kind === 'auth' ? [setToken] : []))
+      .showWarningMessage(err.message, ...(err.kind === 'auth' ? [signIn, setToken] : []))
       .then((choice) => {
         if (choice === setToken) {
           void vscode.commands.executeCommand('lory.setToken');
+        } else if (choice === signIn) {
+          void vscode.commands.executeCommand('lory.login');
         }
       });
   }
@@ -260,14 +324,27 @@ export class Analyzer implements vscode.Disposable {
   private render(
     document: vscode.TextDocument,
     findings: Finding[],
-    config: LoryConfig
-  ): void {
+    config: LoryConfig,
+    notify = true
+  ): AnchoredFinding[] {
+    const id = key(document);
     const anchoredFindings: AnchoredFinding[] = [];
     const diagnostics: vscode.Diagnostic[] = [];
 
-    const ordered = [...findings].sort(
-      (a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || a.line - b.line
-    );
+    this.raw.set(id, findings);
+
+    // A file that is no longer eligible (excluded, language removed, disabled)
+    // keeps no findings: a .loryignore edit should make them go away.
+    const eligible =
+      config.enable &&
+      config.languages.includes(document.languageId) &&
+      !isExcluded(document.uri, config.exclude);
+
+    const ordered = eligible
+      ? [...findings].sort(
+          (a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || a.line - b.line
+        )
+      : [];
 
     for (const finding of ordered) {
       if (!passesFilter(finding, config) || isSuppressed(document, finding)) {
@@ -282,23 +359,43 @@ export class Analyzer implements vscode.Disposable {
       diagnostics.push(toDiagnostic(finding, range));
     }
 
-    this.anchored.set(key(document), anchoredFindings);
+    this.anchored.set(id, anchoredFindings);
     this.diagnostics.set(document.uri, diagnostics);
-    this.scannedFiles.add(key(document));
-    this.onFindingsChangedEmitter.fire();
+    this.scannedFiles.add(id);
+    if (notify) {
+      this.onFindingsChangedEmitter.fire();
+    }
+    return anchoredFindings;
   }
 
   /**
-   * Apply findings for a document scanned during workspace scan.
+   * Apply findings for a document scanned during workspace scan. Returns the
+   * findings actually displayed after filters and suppressions.
    */
   applyWorkspaceScanResult(
     document: vscode.TextDocument,
     findings: Finding[],
     config: LoryConfig
-  ): void {
+  ): AnchoredFinding[] {
     const id = key(document);
-    this.scannedFiles.add(id);
-    this.render(document, findings, config);
+    const text = document.getText();
+    for (const finding of findings) {
+      this.snapshot(finding, text, 1);
+    }
+    this.failedFiles.delete(id);
+    this.errors.delete(id);
+    this.reviewed.set(id, hashOf(text, 1, config));
+    return this.render(document, findings, config);
+  }
+
+  /** Record that a file could not be scanned, so it is never shown as Clean. */
+  markScanFailed(uri: vscode.Uri, reason: string): void {
+    this.failedFiles.set(uri.toString(), reason);
+    this.onFindingsChangedEmitter.fire();
+  }
+
+  getFailedFiles(): Map<string, string> {
+    return new Map(this.failedFiles);
   }
 
   getAllFindings(): Map<string, AnchoredFinding[]> {
@@ -319,6 +416,14 @@ export class Analyzer implements vscode.Disposable {
     return counts;
   }
 
+  totalFindings(): number {
+    let total = 0;
+    for (const findings of this.anchored.values()) {
+      total += findings.length;
+    }
+    return total;
+  }
+
   private countsFor(document: vscode.TextDocument): Record<string, number> {
     const counts: Record<string, number> = {};
     for (const { finding } of this.findingsFor(document)) {
@@ -327,9 +432,15 @@ export class Analyzer implements vscode.Disposable {
     return counts;
   }
 
+  private activeDocument(): vscode.TextDocument | undefined {
+    return vscode.window.activeTextEditor?.document;
+  }
+
   /** Recompute the status bar for whichever document is now in front. */
   refreshState(document: vscode.TextDocument | undefined): void {
-    if (this.state.status === 'scanning') {
+    const id = document ? key(document) : undefined;
+    if (id && this.inflight.has(id)) {
+      this.publishState({ status: 'scanning', counts: this.countsFor(document!) });
       return;
     }
     if (!this.tokens.current()) {
@@ -340,20 +451,133 @@ export class Analyzer implements vscode.Disposable {
       });
       return;
     }
+    if (!this.consent.granted()) {
+      this.publishState({
+        status: 'needs-consent',
+        message: 'Lory needs permission to send code for review.',
+        counts: {},
+      });
+      return;
+    }
+    if (!this.trusted()) {
+      this.publishState({
+        status: 'untrusted',
+        message: 'Automatic reviews are paused until you trust this workspace.',
+        counts: document ? this.countsFor(document) : {},
+      });
+      return;
+    }
+    const error = id ? this.errors.get(id) : undefined;
+    if (error) {
+      this.publishState({ status: 'error', message: error, counts: this.countsFor(document!) });
+      return;
+    }
     this.publishState({
       status: 'idle',
       counts: document ? this.countsFor(document) : {},
     });
   }
 
+  /**
+   * Keep findings attached to their code while the document is edited.
+   *
+   * Lines inserted or removed above a finding move it; the findings are then
+   * re-rendered, which also drops one the developer just silenced with an
+   * inserted `lory-ignore` comment, in every scan mode.
+   */
+  onDocumentChanged(event: vscode.TextDocumentChangeEvent): void {
+    const id = key(event.document);
+    const findings = this.raw.get(id);
+    if (!findings || findings.length === 0 || event.contentChanges.length === 0) {
+      return;
+    }
+    const changes: LineChange[] = event.contentChanges.map((c) => ({
+      startLine: c.range.start.line,
+      startCharacter: c.range.start.character,
+      endLine: c.range.end.line,
+      endCharacter: c.range.end.character,
+      text: c.text,
+    }));
+    let moved = false;
+    for (const finding of findings) {
+      const before = { line: finding.line, endLine: finding.end_line ?? finding.line };
+      const after = shiftSpanAll(before, changes);
+      if (after.line !== before.line || after.endLine !== before.endLine) {
+        moved = true;
+        finding.line = Math.max(1, after.line);
+        if (after.endLine > finding.line) {
+          finding.end_line = after.endLine;
+        } else {
+          delete finding.end_line;
+        }
+      }
+    }
+    const shownBefore = this.anchored.get(id)?.length ?? 0;
+    const shown = this.render(event.document, findings, readConfig(event.document.uri), false);
+    if (moved || shown.length !== shownBefore) {
+      this.onFindingsChangedEmitter.fire();
+      this.refreshState(this.activeDocument());
+    }
+  }
+
+  /**
+   * Where a finding's code is now, or null when it changed since the review.
+   * Used before applying a fix so it never overwrites the wrong lines.
+   */
+  locate(document: vscode.TextDocument, finding: Finding): LocatedFinding | null {
+    const lines: string[] = [];
+    for (let i = 0; i < document.lineCount; i++) {
+      lines.push(document.lineAt(i).text);
+    }
+    const snapshot = this.snapshots.get(finding);
+    const span = (finding.end_line ?? finding.line) - finding.line;
+    if (snapshot === undefined) {
+      return null;
+    }
+    const line = locateSnapshot(lines, snapshot, finding.line);
+    if (line === null) {
+      return null;
+    }
+    return { startLine: line - 1, endLine: line - 1 + span };
+  }
+
+  /** Stop showing one finding (after a fix or a suppression). */
+  dismiss(uri: vscode.Uri, finding: Finding): void {
+    const id = uri.toString();
+    const raw = this.raw.get(id);
+    if (raw) {
+      this.raw.set(
+        id,
+        raw.filter((f) => f !== finding)
+      );
+    }
+    const shown = this.anchored.get(id);
+    if (shown) {
+      const remaining = shown.filter((a) => a.finding !== finding);
+      this.anchored.set(id, remaining);
+      this.diagnostics.set(
+        uri,
+        remaining.map((a) => toDiagnostic(a.finding, a.range))
+      );
+    }
+    this.onFindingsChangedEmitter.fire();
+    this.refreshState(this.activeDocument());
+  }
+
   clear(document: vscode.TextDocument): void {
-    const id = key(document);
-    this.cancel(id);
-    this.diagnostics.delete(document.uri);
+    this.cancel(key(document));
+    this.removeKey(key(document), document.uri);
+    this.refreshState(document);
+  }
+
+  private removeKey(id: string, uri: vscode.Uri): void {
+    this.diagnostics.delete(uri);
+    this.raw.delete(id);
     this.anchored.delete(id);
     this.reviewed.delete(id);
     this.scannedFiles.delete(id);
-    this.refreshState(document);
+    this.failedFiles.delete(id);
+    this.errors.delete(id);
     this.onFindingsChangedEmitter.fire();
   }
 
@@ -367,10 +591,13 @@ export class Analyzer implements vscode.Disposable {
     }
     this.debounces.clear();
     this.diagnostics.clear();
+    this.raw.clear();
     this.anchored.clear();
     this.reviewed.clear();
     this.scannedFiles.clear();
-    this.publishState({ status: 'idle', counts: {} });
+    this.failedFiles.clear();
+    this.errors.clear();
+    this.refreshState(this.activeDocument());
     this.onFindingsChangedEmitter.fire();
   }
 
@@ -381,25 +608,54 @@ export class Analyzer implements vscode.Disposable {
 
   /** Re-apply filters and suppressions to what is already on screen. */
   rerender(document: vscode.TextDocument): void {
-    const existing = this.anchored.get(key(document));
-    if (!existing || existing.length === 0) {
+    const existing = this.raw.get(key(document));
+    if (!existing) {
       return;
     }
-    this.render(
-      document,
-      existing.map((a) => a.finding),
-      readConfig(document.uri)
-    );
+    this.render(document, existing, readConfig(document.uri));
   }
 
+  /**
+   * Re-apply settings and policy files to every file with findings, open or
+   * not. Closed files are opened (without showing them) to re-check
+   * suppressions and anchoring.
+   */
+  async rerenderAll(): Promise<void> {
+    const open = new Map<string, vscode.TextDocument>();
+    for (const doc of vscode.workspace.textDocuments ?? []) {
+      open.set(key(doc), doc);
+    }
+    for (const id of [...this.raw.keys()]) {
+      let doc = open.get(id);
+      if (!doc) {
+        const uri = vscode.Uri.parse(id);
+        if (uri.scheme !== 'file') {
+          continue;
+        }
+        try {
+          doc = await vscode.workspace.openTextDocument(uri);
+        } catch {
+          // The file is gone; its findings go with it.
+          this.removeKey(id, uri);
+          continue;
+        }
+      }
+      this.rerender(doc);
+    }
+    this.refreshState(this.activeDocument());
+  }
+
+  /**
+   * A document closed. Its findings stay (in the tree and the Problems panel)
+   * until cleared or rescanned; only pending work for it stops. Untitled
+   * buffers are gone for good once closed, so they are dropped entirely.
+   */
   forget(document: vscode.TextDocument): void {
     const id = key(document);
     this.cancel(id);
-    this.anchored.delete(id);
-    this.reviewed.delete(id);
-    // Diagnostics for a closed file are dropped by VS Code for untitled docs but
-    // persist for files, which is what makes the Problems panel useful after a
-    // scan. They are cleared explicitly by the Clear commands.
+    if (document.uri.scheme === 'untitled') {
+      this.removeKey(id, document.uri);
+    }
   }
 
   private cancel(id: string): void {

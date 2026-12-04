@@ -23,8 +23,117 @@ export function generateRandomHex(bytes = 16): string {
   return crypto.randomBytes(bytes).toString('hex');
 }
 
+export const OAUTH_USERINFO_PATH = '/talon/mcp/oauth/userinfo';
+
+/** Access tokens (minted by the MCP page or by OAuth) share this shape. */
+export const ACCESS_TOKEN_PATTERN = /^lkmcp_[A-Za-z0-9_-]{8,}$/;
+
+const OAUTH_HTTP_TIMEOUT_MS = 15_000;
+
+export interface OAuthTokens {
+  accessToken: string;
+  /** Rotating refresh token (`lkrt_...`). Absent if the server issued none. */
+  refreshToken?: string | undefined;
+  /** Epoch milliseconds at which the access token expires. */
+  expiresAt?: number | undefined;
+  userEmail?: string | undefined;
+  companyName?: string | undefined;
+  companyId?: string | undefined;
+}
+
+/** Result of a token-endpoint call. `permanent` means retrying will not help. */
+export type TokenResult =
+  | { ok: true; tokens: OAuthTokens }
+  | { ok: false; permanent: boolean; message: string };
+
+export interface UserInfo {
+  userEmail?: string | undefined;
+  companyName?: string | undefined;
+  companyId?: string | undefined;
+}
+
+export type UserInfoResult =
+  | { ok: true; info: UserInfo }
+  | { ok: false; status: number; message: string };
+
+function trimBase(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, '');
+}
+
+function str(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+}
+
+/** Parse a token endpoint JSON body. */
+export function parseTokenResponse(data: Record<string, unknown>, now = Date.now()): OAuthTokens | null {
+  const accessToken = str(data.access_token);
+  if (!accessToken || !ACCESS_TOKEN_PATTERN.test(accessToken)) {
+    return null;
+  }
+  const expiresIn = Number(data.expires_in);
+  return {
+    accessToken,
+    refreshToken: str(data.refresh_token),
+    expiresAt: Number.isFinite(expiresIn) && expiresIn > 0 ? now + expiresIn * 1000 : undefined,
+    userEmail: str(data.user_email) ?? str(data.email),
+    companyName: str(data.company_name) ?? str(data.org_name),
+    companyId: str(data.company_id),
+  };
+}
+
+async function postToken(
+  baseUrl: string,
+  params: Record<string, string>,
+  logError?: (msg: string) => void
+): Promise<TokenResult> {
+  const tokenUrl = `${trimBase(baseUrl)}${OAUTH_TOKEN_PATH}`;
+  let res: Response;
+  try {
+    res = await fetch(tokenUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: new URLSearchParams(params).toString(),
+      signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logError?.(`Token request failed: ${msg}`);
+    return { ok: false, permanent: false, message: `Could not reach the sign-in server: ${msg}` };
+  }
+
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+
+  if (!res.ok) {
+    const code = typeof data.error === 'string' ? data.error : `HTTP ${res.status}`;
+    logError?.(`Token endpoint returned ${res.status} (${code}).`);
+    // invalid_grant / invalid_client are final: the code or refresh token is
+    // spent, revoked or expired. 5xx and rate limits are worth retrying later.
+    const permanent = res.status >= 400 && res.status < 500 && res.status !== 429;
+    return { ok: false, permanent, message: `Sign-in server rejected the request (${code}).` };
+  }
+
+  const tokens = parseTokenResponse(data);
+  if (!tokens) {
+    logError?.('Token endpoint did not return a valid access_token.');
+    return { ok: false, permanent: true, message: 'Sign-in server did not return a valid access token.' };
+  }
+  return { ok: true, tokens };
+}
+
 /**
  * Exchanges authorization code and PKCE verifier at the Talon OAuth token endpoint.
+ * Returns null on any failure; the caller must store nothing in that case.
  */
 export async function exchangeOAuthCode(
   baseUrl: string,
@@ -32,55 +141,64 @@ export async function exchangeOAuthCode(
   redirectUri: string,
   verifier: string,
   logError?: (msg: string) => void
-): Promise<{
-  accessToken: string;
-  userEmail?: string | undefined;
-  companyName?: string | undefined;
-  companyId?: string | undefined;
-} | null> {
-  const tokenUrl = `${baseUrl.replace(/\/+$/, '')}${OAUTH_TOKEN_PATH}`;
-  const body = new URLSearchParams({
-    grant_type: 'authorization_code',
-    client_id: OAUTH_CLIENT_ID,
-    code,
-    redirect_uri: redirectUri,
-    code_verifier: verifier,
-  });
+): Promise<OAuthTokens | null> {
+  const result = await postToken(
+    baseUrl,
+    {
+      grant_type: 'authorization_code',
+      client_id: OAUTH_CLIENT_ID,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: verifier,
+    },
+    logError
+  );
+  return result.ok ? result.tokens : null;
+}
 
+/** Rotate a refresh token for a fresh access/refresh pair. */
+export async function refreshOAuthToken(
+  baseUrl: string,
+  refreshToken: string,
+  logError?: (msg: string) => void
+): Promise<TokenResult> {
+  return postToken(
+    baseUrl,
+    { grant_type: 'refresh_token', client_id: OAUTH_CLIENT_ID, refresh_token: refreshToken },
+    logError
+  );
+}
+
+/** Look up the account behind an access token via the OAuth userinfo endpoint. */
+export async function fetchUserInfo(baseUrl: string, token: string): Promise<UserInfoResult> {
+  let res: Response;
   try {
-    const res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: body.toString(),
+    res = await fetch(`${trimBase(baseUrl)}${OAUTH_USERINFO_PATH}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
     });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      logError?.(`Token exchange HTTP ${res.status}: ${errText}`);
-      return null;
-    }
-
-    const data = (await res.json()) as Record<string, unknown>;
-    const accessToken = typeof data.access_token === 'string' ? data.access_token : undefined;
-    if (!accessToken) {
-      logError?.('Token exchange did not return access_token in response.');
-      return null;
-    }
-
-    return {
-      accessToken,
-      userEmail: typeof data.user_email === 'string' ? data.user_email : undefined,
-      companyName: typeof data.company_name === 'string' ? data.company_name : undefined,
-      companyId: typeof data.company_id === 'string' ? data.company_id : undefined,
-    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    logError?.(`Token exchange failed: ${msg}`);
-    return null;
+    return { ok: false, status: 0, message: `Could not reach the account server: ${msg}` };
   }
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+  if (!res.ok) {
+    const desc = str(data.error_description) ?? str(data.error) ?? `HTTP ${res.status}`;
+    return { ok: false, status: res.status, message: desc };
+  }
+  return {
+    ok: true,
+    info: {
+      userEmail: str(data.user_email) ?? str(data.email),
+      companyName: str(data.company_name) ?? str(data.org_name),
+      companyId: str(data.company_id),
+    },
+  };
 }
 
 /**

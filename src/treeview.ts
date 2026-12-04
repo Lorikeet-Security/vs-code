@@ -4,23 +4,30 @@ import type { TokenStore } from './token.ts';
 import type { Finding, Severity } from './types.ts';
 import { SEVERITIES } from './types.ts';
 import type { AnchoredFinding } from './diagnostics.ts';
+import { codeFence } from './html.ts';
 
 // ── Open Findings Tree Provider ──────────────────────────────────────────
 
 export class LoryFindingsTreeProvider
-  implements vscode.TreeDataProvider<FindingTreeItem | SeverityGroupItem | EmptyTreeItem>
+  implements vscode.TreeDataProvider<FindingTreeItem | SeverityGroupItem | EmptyTreeItem>, vscode.Disposable
 {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<
     FindingTreeItem | SeverityGroupItem | EmptyTreeItem | undefined | void
   >();
   readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
+  private readonly subscription: vscode.Disposable;
 
   constructor(private readonly analyzer: Analyzer) {
-    analyzer.onDidChangeFindings(() => this.refresh());
+    this.subscription = analyzer.onDidChangeFindings(() => this.refresh());
   }
 
   refresh(): void {
     this.onDidChangeTreeDataEmitter.fire();
+  }
+
+  dispose(): void {
+    this.subscription.dispose();
+    this.onDidChangeTreeDataEmitter.dispose();
   }
 
   getTreeItem(
@@ -41,14 +48,9 @@ export class LoryFindingsTreeProvider
 
     if (!element) {
       // Top-level: Severity Groups or Empty state
+      // Empty: the view's welcome content (package.json viewsWelcome) takes over.
       if (totalFindingsCount === 0) {
-        return [
-          new EmptyTreeItem(
-            'No open security findings',
-            'Run "Scan Workspace" or open a file to review.',
-            'shield'
-          ),
-        ];
+        return [];
       }
 
       // Group findings by severity
@@ -78,8 +80,11 @@ export class LoryFindingsTreeProvider
       }
     }
 
-    // Sort findings by line number
-    items.sort((a, b) => a.anchored.finding.line - b.anchored.finding.line);
+    // By file, then by line, so one file's findings sit together.
+    items.sort(
+      (a, b) =>
+        a.uri.path.localeCompare(b.uri.path) || a.anchored.finding.line - b.anchored.finding.line
+    );
     return items;
   }
 }
@@ -123,7 +128,9 @@ export class FindingTreeItem extends vscode.TreeItem {
     }
     md.appendMarkdown(`${finding.detail}\n\n`);
     if (finding.fix) {
-      md.appendMarkdown(`**Suggested Fix:**\n\`\`\`\n${finding.fix}\n\`\`\`\n`);
+      const fix = finding.fix.replace(/\r?\n$/, '');
+      const fence = codeFence(fix);
+      md.appendMarkdown(`**Suggested Fix:**\n${fence}\n${fix}\n${fence}\n`);
     }
     this.tooltip = md;
 
@@ -148,19 +155,25 @@ export class FindingTreeItem extends vscode.TreeItem {
 // ── Scanned Assets & Files Tree Provider ─────────────────────────────────
 
 export class LoryAssetsTreeProvider
-  implements vscode.TreeDataProvider<AssetTreeItem | EmptyTreeItem>
+  implements vscode.TreeDataProvider<AssetTreeItem | EmptyTreeItem>, vscode.Disposable
 {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<
     AssetTreeItem | EmptyTreeItem | undefined | void
   >();
   readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
+  private readonly subscription: vscode.Disposable;
 
   constructor(private readonly analyzer: Analyzer) {
-    analyzer.onDidChangeFindings(() => this.refresh());
+    this.subscription = analyzer.onDidChangeFindings(() => this.refresh());
   }
 
   refresh(): void {
     this.onDidChangeTreeDataEmitter.fire();
+  }
+
+  dispose(): void {
+    this.subscription.dispose();
+    this.onDidChangeTreeDataEmitter.dispose();
   }
 
   getTreeItem(element: AssetTreeItem | EmptyTreeItem): vscode.TreeItem {
@@ -168,16 +181,11 @@ export class LoryAssetsTreeProvider
   }
 
   async getChildren(): Promise<(AssetTreeItem | EmptyTreeItem)[]> {
-    const scannedUris = this.analyzer.getScannedFiles();
+    const failed = this.analyzer.getFailedFiles();
+    const scannedUris = [...new Set([...this.analyzer.getScannedFiles(), ...failed.keys()])];
 
     if (scannedUris.length === 0) {
-      return [
-        new EmptyTreeItem(
-          'No files scanned yet',
-          'Open files or click "Scan Workspace" to inspect assets.',
-          'file-code'
-        ),
-      ];
+      return [];
     }
 
     const items: AssetTreeItem[] = [];
@@ -186,11 +194,16 @@ export class LoryAssetsTreeProvider
     for (const uriStr of scannedUris) {
       const uri = vscode.Uri.parse(uriStr);
       const findings = allFindings.get(uriStr) ?? [];
-      items.push(new AssetTreeItem(uri, findings.length));
+      items.push(new AssetTreeItem(uri, findings.length, failed.get(uriStr)));
     }
 
-    // Sort: files with findings first, then alphabetically
-    items.sort((a, b) => b.findingsCount - a.findingsCount || a.filename.localeCompare(b.filename));
+    // Failed first (they need attention), then files with findings, then by name.
+    items.sort(
+      (a, b) =>
+        Number(b.failure !== undefined) - Number(a.failure !== undefined) ||
+        b.findingsCount - a.findingsCount ||
+        a.filename.localeCompare(b.filename)
+    );
     return items;
   }
 }
@@ -198,24 +211,33 @@ export class LoryAssetsTreeProvider
 export class AssetTreeItem extends vscode.TreeItem {
   public readonly filename: string;
 
-  constructor(public readonly uri: vscode.Uri, public readonly findingsCount: number) {
+  constructor(
+    public readonly uri: vscode.Uri,
+    public readonly findingsCount: number,
+    /** Why the last scan of this file failed, if it did. */
+    public readonly failure?: string
+  ) {
     const basename = uri.path.split('/').pop() || 'untitled';
     super(basename, vscode.TreeItemCollapsibleState.None);
 
     this.filename = basename;
     const relPath = vscode.workspace.asRelativePath(uri);
-    this.description = findingsCount === 0 ? '✓ Clean' : `${findingsCount} finding(s)`;
 
-    this.tooltip = `File: ${relPath}\n${
-      findingsCount === 0
-        ? 'No security vulnerabilities detected.'
-        : `${findingsCount} vulnerability findings anchored.`
-    }`;
-
-    this.iconPath =
-      findingsCount === 0
-        ? new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed'))
-        : new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'));
+    // A file is only Clean when a review actually completed with nothing to
+    // show. A failed review is never presented as a clean one.
+    if (failure !== undefined) {
+      this.description = 'Scan failed';
+      this.tooltip = `File: ${relPath}\nThe last review failed: ${failure}`;
+      this.iconPath = new vscode.ThemeIcon('error', new vscode.ThemeColor('problemsErrorIcon.foreground'));
+    } else if (findingsCount === 0) {
+      this.description = 'Clean';
+      this.tooltip = `File: ${relPath}\nNo findings in the last review.`;
+      this.iconPath = new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed'));
+    } else {
+      this.description = `${findingsCount} finding(s)`;
+      this.tooltip = `File: ${relPath}\n${findingsCount} finding(s) from the last review.`;
+      this.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'));
+    }
 
     this.contextValue = 'loryScannedAsset';
 
@@ -229,19 +251,29 @@ export class AssetTreeItem extends vscode.TreeItem {
 
 // ── Account & Subscription Tree Provider ─────────────────────────────────
 
-export class LoryAccountTreeProvider implements vscode.TreeDataProvider<AccountItem> {
+export class LoryAccountTreeProvider implements vscode.TreeDataProvider<AccountItem>, vscode.Disposable {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<
     AccountItem | undefined | void
   >();
   readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
+  private readonly subscriptions: vscode.Disposable[];
 
   constructor(private readonly tokenStore: TokenStore) {
-    tokenStore.onDidChange(() => this.refresh());
-    tokenStore.onDidChangeAccount(() => this.refresh());
+    this.subscriptions = [
+      tokenStore.onDidChange(() => this.refresh()),
+      tokenStore.onDidChangeAccount(() => this.refresh()),
+    ];
   }
 
   refresh(): void {
     this.onDidChangeTreeDataEmitter.fire();
+  }
+
+  dispose(): void {
+    for (const d of this.subscriptions) {
+      d.dispose();
+    }
+    this.onDidChangeTreeDataEmitter.dispose();
   }
 
   getTreeItem(element: AccountItem): vscode.TreeItem {
@@ -276,7 +308,9 @@ export class LoryAccountTreeProvider implements vscode.TreeDataProvider<AccountI
     }
 
     // 2. User Email
-    const email = account?.userEmail ?? (token ? 'Authenticated Subscriber' : 'Unauthenticated');
+    // Only what the server reported. Unknown is said plainly, never filled in.
+    const unknown = token ? 'Unknown (run Lory: Refresh)' : 'Not signed in';
+    const email = account?.userEmail ?? unknown;
     items.push(
       new AccountItem(
         'User Email',
@@ -287,7 +321,7 @@ export class LoryAccountTreeProvider implements vscode.TreeDataProvider<AccountI
     );
 
     // 3. Organization / Company
-    const org = account?.companyName ?? (token ? 'Lorikeet Workspace' : 'None');
+    const org = account?.companyName ?? unknown;
     items.push(
       new AccountItem(
         'Organization',
@@ -298,7 +332,7 @@ export class LoryAccountTreeProvider implements vscode.TreeDataProvider<AccountI
     );
 
     // 4. Plan & Tier
-    const tier = account?.tier ?? (token ? 'Enterprise / Pro' : 'Free (Expired / Inactive)');
+    const tier = account?.tier ?? (token ? 'Not reported' : 'No active token');
     items.push(
       new AccountItem(
         'Plan & Tier',

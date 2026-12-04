@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 
-import { matchesAny } from './glob.ts';
+import { isPathExcluded } from './glob.ts';
 import type { PolicyStore } from './policyStore.ts';
 import {
   CONFIDENCE_RANK,
@@ -11,6 +11,9 @@ import {
   isConfidence,
   isSeverity,
 } from './types.ts';
+
+/** The review endpoint refuses payloads over this many UTF-8 bytes (MAX_CODE_BYTES). */
+export const MAX_REVIEW_BYTES = 65536;
 
 export type ScanTrigger = 'type' | 'save' | 'manual';
 
@@ -52,9 +55,9 @@ export function readConfig(scope?: vscode.Uri, policyStore?: PolicyStore): LoryC
 
   const baseExclude = c.get<string[]>('exclude', []);
   const jsonExclude = jsonCfg.exclude ?? [];
-  const combinedExclude = Array.from(
-    new Set([...baseExclude, ...ignorePatterns, ...jsonExclude])
-  );
+  // Order matters: a later `!pattern` from .loryignore re-includes a path an
+  // earlier pattern excluded, as in .gitignore.
+  const combinedExclude = [...baseExclude, ...ignorePatterns, ...jsonExclude];
 
   const languages = jsonCfg.languages ?? c.get<string[]>('languages', []);
 
@@ -103,7 +106,8 @@ export function passesFilter(finding: Finding, config: LoryConfig): boolean {
  */
 export function scanBlocker(
   document: vscode.TextDocument,
-  config: LoryConfig
+  config: LoryConfig,
+  range?: vscode.Range
 ): string | null {
   if (!config.enable) {
     return 'Lory is disabled for this file (lory.enable).';
@@ -118,13 +122,27 @@ export function scanBlocker(
     return `Lory is not configured for ${document.languageId} (lory.languages).`;
   }
   if (isExcluded(document.uri, config.exclude)) {
-    return 'This file matches a lory.exclude pattern.';
+    return 'This file matches a lory.exclude or .loryignore pattern.';
   }
-  if (document.lineCount > config.maxFileLines) {
-    return `File is ${document.lineCount} lines, over the ${config.maxFileLines} line limit. Select a region and run Lory: Scan Selection.`;
+  // Size limits apply to what is actually sent: the selection when there is
+  // one, so a selection is the way to review part of a large file.
+  const lineCount = range ? range.end.line - range.start.line + 1 : document.lineCount;
+  const what = range ? 'Selection' : 'File';
+  if (lineCount > config.maxFileLines) {
+    return range
+      ? `Selection is ${lineCount} lines, over the ${config.maxFileLines} line limit. Select a smaller region.`
+      : `File is ${lineCount} lines, over the ${config.maxFileLines} line limit. Select a region and run Lory: Scan Selection.`;
   }
-  if (document.getText().trim() === '') {
-    return 'File is empty.';
+  const text = range ? document.getText(range) : document.getText();
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > MAX_REVIEW_BYTES) {
+    return (
+      `${what} is ${Math.ceil(bytes / 1024)} KB, over Lory's 64 KB review limit. ` +
+      (range ? 'Select a smaller region.' : 'Select a region and run Lory: Scan Selection, or exclude generated and minified files.')
+    );
+  }
+  if (text.trim() === '') {
+    return `${what} is empty.`;
   }
   return null;
 }
@@ -133,5 +151,5 @@ export function isExcluded(uri: vscode.Uri, patterns: string[]): boolean {
   // Checked against both forms: a workspace-relative pattern like `dist/**`
   // only matches the relative path, while an absolute pattern a user pasted in
   // only matches fsPath.
-  return matchesAny(patterns, vscode.workspace.asRelativePath(uri, false), uri.fsPath);
+  return isPathExcluded(patterns, vscode.workspace.asRelativePath(uri, false), uri.fsPath);
 }

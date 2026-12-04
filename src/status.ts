@@ -47,6 +47,14 @@ export class StatusBar implements vscode.Disposable {
         );
         return;
 
+      case 'untrusted':
+        this.item.text = '$(workspace-untrusted) Lory: paused';
+        this.item.tooltip =
+          state.message ?? 'Automatic reviews are paused until you trust this workspace.';
+        this.item.command = 'workbench.trust.manage';
+        this.item.backgroundColor = undefined;
+        return;
+
       case 'error':
         this.item.text = '$(shield) Lory: error';
         this.item.tooltip = state.message ?? 'The last review failed.';

@@ -4,10 +4,16 @@ import type { Finding, Severity } from './types.ts';
 
 export const DIAGNOSTIC_SOURCE = 'Lory';
 
-/** Comment developers write to silence a finding on the following line. */
-const IGNORE_NEXT_LINE = /lory-ignore(?:-next-line)?\b/i;
+/**
+ * Comment developers write to silence a finding on the following line.
+ *
+ * The lookahead (not `\b`) stops `lory-ignore-file` matching as a line marker:
+ * `\b` sits between `e` and `-`, so a file marker past line 20 used to silence
+ * the line below it.
+ */
+export const IGNORE_NEXT_LINE = /lory-ignore(?:-next-line)?(?![\w-])/i;
 /** Comment that silences every finding in the file. */
-const IGNORE_FILE = /lory-ignore-file\b/i;
+export const IGNORE_FILE = /lory-ignore-file(?![\w-])/i;
 
 /**
  * A finding plus where it actually landed.
