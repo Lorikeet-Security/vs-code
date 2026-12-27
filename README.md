@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/status-production-20c997" alt="production">
-  <img src="https://img.shields.io/badge/release-v1.2.0-ba5663" alt="v1.2.0">
+  <img src="https://img.shields.io/badge/release-v1.3.0-ba5663" alt="v1.3.0">
   <img src="https://img.shields.io/badge/vscode-%5E1.85-007acc" alt="vscode ^1.85">
   <img src="https://img.shields.io/badge/license-MIT-20c997" alt="MIT">
 </p>
@@ -102,7 +102,11 @@ request, and neither does switching tabs and back.
 | **Understand it** | `Ctrl/Cmd + .`, then *Lory: explain*. Opens the full write-up with the CWE reference and buttons to apply, preview, or ignore. |
 | **Mark as false positive** | `Ctrl/Cmd + .`, then *Lory: mark as false positive*. Adds a `lory-ignore` comment recording your reason. Nothing is sent to Lorikeet; *Copy Details* puts a plain-text summary (no code) on your clipboard if you want to pass it on. |
 | **Silence it** | `Ctrl/Cmd + .`, then *Lory: ignore this finding*. Inserts a `lory-ignore` comment. |
-| **Review a fragment** | Select the lines, right click, *Lory: Scan Selection*. Use this on files too large to review whole. |
+| **Review a fragment** | Select the lines, right click, *Lory: Scan Selection*. Preserves findings outside the selection. |
+| **Chat with `@lory`** | Open VS Code Chat and type `@lory /scan`, `@lory /explain`, or `@lory /fix` to ask about findings or CWEs in the active file. |
+| **Export SARIF** | Run `Lory: Export SARIF Report` (`lory.exportSarif`) to save findings as SARIF v2.1.0 for GitHub Code Scanning or CI/CD. |
+| **Offline fallback** | When unauthenticated or offline, `lory.offlineFallback` runs local zero-dependency checks (secrets, injection, XSS, TLS, HTTP URLs) tagged `[offline]`. |
+| **Keyboard shortcut** | Press `Ctrl+Shift+L` (`Cmd+Shift+L` on macOS) to scan the active file. |
 
 ### Dedicated Activity Bar (Lory Security)
 
@@ -161,7 +165,8 @@ away, whatever `lory.scanOn` is set to.
 | `lory.maxFileLines` | `1500` | Files longer than this are skipped; scan a selection instead. Files over 64 KB are skipped too (the server's limit). |
 | `lory.stream` | `true` | Render findings as they arrive. |
 | `lory.timeoutMs` | `60000` | Give up on a review after this long, in milliseconds (5,000 to 180,000). |
-| `lory.baseUrl` | lorikeetsecurity.com | Point at a self-hosted instance. |
+| `lory.baseUrl` | lorikeetsecurity.com | Point at a self-hosted instance (`https://` required; `http://localhost` allowed for local dev). |
+| `lory.offlineFallback` | `true` | Run local static checks (`[offline]`) when unauthenticated or the server is unreachable. |
 
 `lory.scanOn`, the filters, `lory.languages`, and `lory.exclude` are all resource-scoped,
 so a monorepo can review its services and ignore its generated clients.
@@ -235,10 +240,15 @@ leaves the machine:
 | [src/qa-regression.test.ts](src/qa-regression.test.ts) | Protocol and parser edge cases |
 | [src/qa-fixes.test.ts](src/qa-fixes.test.ts) | Regression tests for the pure-module fixes in 1.2.0 |
 | [src/qa-modules.test.ts](src/qa-modules.test.ts) | Every `vscode`-dependent module, against an in-process mock of the VS Code API |
+| [src/sarif.test.ts](src/sarif.test.ts) | SARIF v2.1.0 export serialization |
+| [src/offline.test.ts](src/offline.test.ts) | Zero-dependency offline fallback static rules |
 
 | | |
 |---|---|
-| [src/extension.ts](src/extension.ts) | Activation, commands, TreeView & provider wiring |
+| [src/extension.ts](src/extension.ts) | Activation, commands, TreeView, Chat & provider wiring |
+| [src/chat.ts](src/chat.ts) | `@lory` interactive Chat Participant (`/scan`, `/explain`, `/fix`) |
+| [src/sarif.ts](src/sarif.ts) | SARIF v2.1.0 report builder (`lory.exportSarif`) |
+| [src/offline.ts](src/offline.ts) | Local static fallback rules (`lory.offlineFallback`) |
 | [src/analyzer.ts](src/analyzer.ts) | Debounce, cache, cancellation, rendering, aggregate metrics |
 | [src/workspace.ts](src/workspace.ts) | Workspace crawler, concurrency pool, multi-file batch reviewer |
 | [src/treeview.ts](src/treeview.ts) | Dedicated Activity Bar TreeViews: Findings, Assets, Account |

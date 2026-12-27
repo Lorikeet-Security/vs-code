@@ -6,6 +6,23 @@ All notable changes to this extension are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-27
+
+Resolves QA and gap-analysis issues (#19 to #28) and adds `@lory` Chat, SARIF v2.1.0 export, and offline static fallback checks.
+
+### Added
+- Interactive `@lory` VS Code Chat Participant (`/scan`, `/explain`, `/fix`) in `src/chat.ts` (#27).
+- `Lory: Export SARIF Report` (`lory.exportSarif`) producing SARIF v2.1.0 output in `src/sarif.ts` (#27).
+- Local zero-dependency `lory.offlineFallback` checks (`[offline]`) in `src/offline.ts` when unauthenticated or offline (#27).
+- Default `Ctrl+Shift+L` / `Cmd+Shift+L` keybinding for `lory.scanFile` (#28).
+
+### Fixed
+- `Lory: Scan Selection` now merges findings within the selected line range instead of overwriting the entire file (#20).
+- Enforced `https://` validation on `lory.baseUrl` (allowing `http://localhost`, `127.0.0.1`, `[::1]` for local dev) (#21).
+- Workspace scans now allow `.loryignore` `!` negation for `vendor`/`dist`/`build`/`out`, warn when `MAX_FILES` is hit, and retry HTTP `429` bursts with `Retry-After` / exponential backoff (#22, #24).
+- Account view displays server-reported `plan`/`tier` (falling back to `Active`), hides the Sign In icon when signed in, and catches `ExplainPanel` / `openExternal` failures (#23, #26, #28).
+- Aligned branding to Lorikeet Security, removed PTaaS upsells, and wired `bump_version` in `publish.yml` (#19, #25).
+
 ## [1.2.0] - 2026-12-04
 
 Fixes the issues from the 2026-12-03 QA review (GitHub issues #1 to #18) and adds
