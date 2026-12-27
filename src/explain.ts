@@ -17,7 +17,10 @@ export class ExplainPanel implements vscode.Disposable {
   private current: { finding: Finding; uri: vscode.Uri | undefined } | undefined;
   private readonly subscriptions: vscode.Disposable[] = [];
 
-  constructor(private readonly onAction: (action: ExplainAction, finding: Finding, uri: vscode.Uri) => Promise<void>) {}
+  constructor(
+    private readonly onAction: (action: ExplainAction, finding: Finding, uri: vscode.Uri) => Promise<void>,
+    private readonly log?: vscode.LogOutputChannel
+  ) {}
 
   show(finding: Finding, uri: vscode.Uri | undefined): void {
     this.current = { finding, uri };
@@ -40,7 +43,11 @@ export class ExplainPanel implements vscode.Disposable {
           if (!isExplainAction(action) || !target?.uri) {
             return;
           }
-          void this.onAction(action, target.finding, target.uri);
+          void this.onAction(action, target.finding, target.uri).catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.log?.error(`Explain action "${action}" failed: ${msg}`);
+            void vscode.window.showErrorMessage(`Lory action failed: ${msg}`);
+          });
         })
       );
     } else {

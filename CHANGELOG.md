@@ -138,6 +138,8 @@ change before 1.0.
 - Rate-limit and rejected-token failures raise a notification at most once until
   the next successful review, so the on-type trigger cannot spam toasts.
 
-[Unreleased]: https://github.com/Lorikeet-Security/vs-code/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Lorikeet-Security/vs-code/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Lorikeet-Security/vs-code/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/Lorikeet-Security/vs-code/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Lorikeet-Security/vs-code/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/Lorikeet-Security/vs-code/releases/tag/v0.1.0

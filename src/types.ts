@@ -1,5 +1,8 @@
 /** The wire contract with `/ptaas/ajax/lory-code-review.php`. */
 
+/** Access tokens (minted by the MCP page or by OAuth) share this shape. */
+export const ACCESS_TOKEN_PATTERN = /^lkmcp_[A-Za-z0-9_-]{8,}$/;
+
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const;
 export type Severity = (typeof SEVERITIES)[number];
 
@@ -124,7 +127,7 @@ export interface AccountInfo {
   userEmail?: string | undefined;
   companyName?: string | undefined;
   companyId?: string | undefined;
-  /** Legacy field from 1.1.0; no longer written. */
+  /** Subscription plan or tier reported by the server, if any. */
   tier?: string | undefined;
   /** How the stored token was obtained. */
   authMethod?: 'oauth' | 'token' | undefined;

@@ -49,13 +49,11 @@ ext install LorikeetSecurity.lory
 
 ### Activation & Authentication
 
-Lory requires an active Lorikeet Security subscription. Every review is authenticated;
-there is no anonymous mode.
+Every review is authenticated with your Lorikeet Security account; there is no anonymous mode.
 
 1. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`).
 2. Run **`Lory: Sign In via Lorikeet SSO`**, or **`Lory: Set Access Token`** and paste an
    `lkmcp_...` token from your [Lorikeet Security MCP Settings](https://lorikeetsecurity.com/talon/dashboard/mcp).
-3. If you don't have a subscription, see [Lorikeet Pricing](https://lorikeetsecurity.com/pricing).
 
 The **Get started with Lory** walkthrough (Help > Get Started) covers the same steps.
 
@@ -68,7 +66,7 @@ The **Get started with Lory** walkthrough (Help > Get Started) covers the same s
   debounce (1.5s, configurable)
             │
             ▼
-  the active file  ──HTTPS──▶  lorikeetsecurity.com/ptaas/ajax/lory-code-review.php
+  the active file  ──HTTPS──▶  lorikeetsecurity.com (Lory review API)
                                             │
                                             ▼
                                    Lory, running the code-review
@@ -133,7 +131,7 @@ workspace each folder's files apply only to that folder. Edits take effect immed
 ### Authentication & Single Sign-On (SSO)
 
 Lory connects to your active Lorikeet Security subscription using secure loopback OAuth 2.1 or access tokens:
-- **One-Click In-IDE Sign In**: Run **`Lory: Sign In via Lorikeet SSO`**. Spawns a local loopback server (`127.0.0.1:54321`), opens your browser to authorize Talon SSO, and saves the session. SSO access tokens last an hour; Lory renews them in the background with the refresh token, so you stay signed in.
+- **One-Click In-IDE Sign In**: Run **`Lory: Sign In via Lorikeet SSO`**. Spawns a local loopback server (`127.0.0.1:54321`), opens your browser to authorize Lorikeet SSO, and saves the session. SSO access tokens last an hour; Lory renews them in the background with the refresh token, so you stay signed in.
 - **Manual Token Entry**: Run **`Lory: Set Access Token`** and paste an `lkmcp_...` token issued from your [MCP Server Settings](https://lorikeetsecurity.com/talon/dashboard/mcp). Lory checks the token with the server before saving it.
 - **Secure SecretStorage**: Tokens and credentials are stored in VS Code's encrypted OS keychain, never written in plaintext `settings.json`.
 
@@ -205,20 +203,11 @@ reviews and signs.
 limit, raise `lory.debounceMs` or switch `lory.scanOn` to `save`. Batch scans pause and
 resume when the server asks them to wait.
 
-## Authentication & Subscription Plans
-
-Lory operates as a commercial AI security analyst. To protect infrastructure and deliver dedicated compute, an active Lorikeet Security account with a valid subscription or API token is required.
-
-| Account Tier | Features | Capacity |
-|---|---|---|
-| **Developer / Pro** | Real-time inline security reviews, AST-aware diagnostics, Quick Auto-Fixes | 120 reviews/min |
-| **Enterprise / PTaaS** | Dedicated team quotas, full PTaaS web scanner integration, custom rulesets | Custom / Unlimited |
-
-### Managing Your Credentials
+## Managing Your Credentials
+- Run **Lory: Sign In via Lorikeet SSO** to authenticate via your browser.
 - Run **Lory: Set Access Token** to save or rotate your token.
 - Tokens are stored securely in VS Code's encrypted `SecretStorage`, never in plaintext `settings.json`.
 - Run **Lory: Open Lorikeet Dashboard & API Keys** to jump directly to your account.
-- Run **Lory: View Subscription Plans & Pricing** to view available upgrades.
 
 ## Development
 
@@ -266,13 +255,6 @@ leaves the machine:
 | [src/actions.ts](src/actions.ts) | Code actions: quick fixes, diff preview, ignore, false positive |
 | [src/config.ts](src/config.ts) | Settings, filters, scan eligibility, policy integration |
 | [src/glob.ts](src/glob.ts) | Exclusion matching |
-
-### Server side
-
-The extension talks to `/ptaas/ajax/lory-code-review.php` in the `lorikeet-security`
-repo, which assembles its prompt from the `code` context of `LorySkillLoader`:
-`identity` + `code-review` + `response-format-findings`. That context carries no sales
-skills, so this surface cannot answer with pricing or a booking.
 
 ## Legal
 

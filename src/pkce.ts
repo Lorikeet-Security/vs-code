@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 
 import { escapeHtml, makeNonce } from './html.ts';
+import { ACCESS_TOKEN_PATTERN } from './types.ts';
 
 export const DEFAULT_SSO_PORT = 54321;
 export const OAUTH_CLIENT_ID = 'nXAJUzhrz6lh6MoWskBKVg';
@@ -25,9 +26,6 @@ export function generateRandomHex(bytes = 16): string {
 
 export const OAUTH_USERINFO_PATH = '/talon/mcp/oauth/userinfo';
 
-/** Access tokens (minted by the MCP page or by OAuth) share this shape. */
-export const ACCESS_TOKEN_PATTERN = /^lkmcp_[A-Za-z0-9_-]{8,}$/;
-
 const OAUTH_HTTP_TIMEOUT_MS = 15_000;
 
 export interface OAuthTokens {
@@ -39,6 +37,7 @@ export interface OAuthTokens {
   userEmail?: string | undefined;
   companyName?: string | undefined;
   companyId?: string | undefined;
+  tier?: string | undefined;
 }
 
 /** Result of a token-endpoint call. `permanent` means retrying will not help. */
@@ -50,6 +49,7 @@ export interface UserInfo {
   userEmail?: string | undefined;
   companyName?: string | undefined;
   companyId?: string | undefined;
+  tier?: string | undefined;
 }
 
 export type UserInfoResult =
@@ -81,6 +81,7 @@ export function parseTokenResponse(data: Record<string, unknown>, now = Date.now
     userEmail: str(data.user_email) ?? str(data.email),
     companyName: str(data.company_name) ?? str(data.org_name),
     companyId: str(data.company_id),
+    tier: str(data.plan) ?? str(data.tier) ?? str(data.subscription_tier),
   };
 }
 
@@ -132,7 +133,7 @@ async function postToken(
 }
 
 /**
- * Exchanges authorization code and PKCE verifier at the Talon OAuth token endpoint.
+ * Exchanges authorization code and PKCE verifier at the Lorikeet OAuth token endpoint.
  * Returns null on any failure; the caller must store nothing in that case.
  */
 export async function exchangeOAuthCode(
@@ -197,6 +198,7 @@ export async function fetchUserInfo(baseUrl: string, token: string): Promise<Use
       userEmail: str(data.user_email) ?? str(data.email),
       companyName: str(data.company_name) ?? str(data.org_name),
       companyId: str(data.company_id),
+      tier: str(data.plan) ?? str(data.tier) ?? str(data.subscription_tier),
     },
   };
 }
@@ -248,7 +250,7 @@ export function renderAuthHtml(success: boolean, message: string, nonce?: string
   const title = success ? 'Authentication Successful' : 'Authentication Failed';
   const color = success ? '#34d399' : '#f87171';
   const badgeColor = success ? '#ba5663' : '#ef4444';
-  const badgeText = success ? 'Lorikeet Talon Connected' : 'Error';
+  const badgeText = success ? 'Lorikeet Security Connected' : 'Error';
   const nonceAttr = nonce ? ` nonce="${escapeHtml(nonce)}"` : '';
   return `<!DOCTYPE html>
 <html lang="en">

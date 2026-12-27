@@ -84,7 +84,7 @@ export class LoryClient {
     const token = this.options.getToken ? await this.options.getToken() : this.options.token;
     if (!token || token.trim() === '') {
       throw new LoryError(
-        `A valid Lorikeet Security access token is required. Run "Lory: Sign In via Lorikeet SSO" or "Lory: Set Access Token", or subscribe at ${this.options.baseUrl}/pricing.`,
+        'A valid Lorikeet Security access token is required. Run "Lory: Sign In via Lorikeet SSO" or "Lory: Set Access Token".',
         'auth'
       );
     }
@@ -142,8 +142,8 @@ export class LoryClient {
 
       if (response.status === 401) {
         throw new LoryError(
-          'Your Lorikeet Security access token was rejected, expired, or your subscription is inactive. ' +
-            `Sign in again or run "Lory: Set Access Token", or manage your subscription at ${this.options.baseUrl}.`,
+          'Your Lorikeet Security access token was rejected or expired. ' +
+            'Sign in again or run "Lory: Set Access Token".',
           'auth'
         );
       }

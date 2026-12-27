@@ -26,11 +26,12 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
-      - name: Run Checks & Tests
-        run: |
-          npm run check
-          npm test
-          npm run build -- --minify
+      - name: Bump Version
+        if: github.event_name == 'workflow_dispatch' && inputs.bump_version != '' && inputs.bump_version != 'none'
+        run: npm version "${{ inputs.bump_version }}" --no-git-tag-version
+
+      - name: Run Tests
+        run: npm test
 
       - name: Publish to VS Code Marketplace
         run: |

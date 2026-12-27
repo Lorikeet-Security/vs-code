@@ -1,13 +1,12 @@
 import * as vscode from 'vscode';
-import type { AccountInfo } from './types.ts';
+import { ACCESS_TOKEN_PATTERN, type AccountInfo } from './types.ts';
 import type { TokenResult, UserInfoResult } from './pkce.ts';
+
+export { ACCESS_TOKEN_PATTERN };
 
 const SECRET_KEY = 'lory.accessToken';
 const ACCOUNT_KEY = 'lory.accountInfo';
 const SESSION_KEY = 'lory.oauthSession';
-
-/** Minted by the portal's MCP page; OAuth access tokens share the prefix. */
-const TOKEN_PATTERN = /^lkmcp_[A-Za-z0-9_-]{8,}$/;
 
 /** Refresh this long before the access token actually expires. */
 const REFRESH_MARGIN_MS = 2 * 60 * 1000;
@@ -182,6 +181,7 @@ export class TokenStore {
         ...(tokens.userEmail ? { userEmail: tokens.userEmail } : {}),
         ...(tokens.companyName ? { companyName: tokens.companyName } : {}),
         ...(tokens.companyId ? { companyId: tokens.companyId } : {}),
+        ...(tokens.tier ? { tier: tokens.tier } : {}),
       };
       await this.setToken(tokens.accessToken, account, {
         // A server that stops rotating keeps the old refresh token valid.
@@ -218,6 +218,7 @@ export class TokenStore {
           userEmail: result.info.userEmail,
           companyName: result.info.companyName,
           companyId: result.info.companyId,
+          ...(result.info.tier ? { tier: result.info.tier } : {}),
         },
       };
     }
@@ -271,7 +272,7 @@ export class TokenStore {
           if (trimmed === '') {
             return 'Paste a token, or press Escape to cancel.';
           }
-          return TOKEN_PATTERN.test(trimmed)
+          return ACCESS_TOKEN_PATTERN.test(trimmed)
             ? undefined
             : 'That does not look like a Lory token. They start with lkmcp_.';
         },
@@ -281,7 +282,7 @@ export class TokenStore {
         return false;
       }
       const token = entered.trim();
-      if (!TOKEN_PATTERN.test(token)) {
+      if (!ACCESS_TOKEN_PATTERN.test(token)) {
         return false;
       }
 

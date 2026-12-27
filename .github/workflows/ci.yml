@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  # Tagging v* builds and uploads the VSIX. Publishing to the Marketplace stays
-  # a deliberate manual step (npm run publish) until the extension leaves alpha.
   push:
     branches: [main]
     tags: ['v*']
@@ -22,7 +20,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
-      - run: npm run build
+      - run: npm run build -- --minify
 
       - name: Package
         run: npx vsce package --no-dependencies --out lory.vsix

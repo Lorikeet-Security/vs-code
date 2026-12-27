@@ -121,11 +121,6 @@
         "category": "Lory"
       },
       {
-        "command": "lory.subscribe",
-        "title": "View Subscription Plans & Pricing",
-        "category": "Lory"
-      },
-      {
         "command": "lory.explainFinding",
         "title": "Explain Finding",
         "category": "Lory",
@@ -160,6 +155,35 @@
         "title": "Scan This File",
         "category": "Lory",
         "icon": "$(shield)"
+      },
+      {
+        "command": "lory.exportSarif",
+        "title": "Export SARIF Report",
+        "category": "Lory",
+        "icon": "$(export)"
+      }
+    ],
+    "chatParticipants": [
+      {
+        "id": "lory.chat",
+        "name": "lory",
+        "fullName": "Lory Security Analyst",
+        "description": "Ask Lory about security findings in the current file, CWE details, and remediation fixes.",
+        "isSticky": true,
+        "commands": [
+          {
+            "name": "explain",
+            "description": "Explain security findings or a specific CWE in the active file"
+          },
+          {
+            "name": "fix",
+            "description": "Suggest fixes for security findings in the active file"
+          },
+          {
+            "name": "scan",
+            "description": "Scan the active file for security vulnerabilities"
+          }
+        ]
       }
     ],
     "viewsContainers": {
@@ -225,7 +249,7 @@
         },
         {
           "command": "lory.login",
-          "when": "view == lory.accountView",
+          "when": "view == lory.accountView && !lory.signedIn",
           "group": "navigation@1"
         }
       ],
@@ -289,6 +313,14 @@
         }
       ]
     },
+    "keybindings": [
+      {
+        "command": "lory.scanFile",
+        "key": "ctrl+shift+l",
+        "mac": "cmd+shift+l",
+        "when": "editorTextFocus"
+      }
+    ],
     "configuration": {
       "title": "Lory",
       "properties": {
@@ -301,7 +333,9 @@
         "lory.baseUrl": {
           "type": "string",
           "default": "https://lorikeetsecurity.com",
-          "markdownDescription": "Base URL of the Lorikeet Security platform. Change this only to point at a self-hosted or development instance.",
+          "pattern": "^(https://.+|http://(localhost|127\\.0\\.0\\.1)(:\\d+)?(/.*)?)$",
+          "patternErrorMessage": "Must be an https:// URL, or http://localhost / http://127.0.0.1 for local development.",
+          "markdownDescription": "Base URL of the Lorikeet Security platform. Must use `https://` (or `http://localhost` / `http://127.0.0.1` for local development).",
           "scope": "machine"
         },
         "lory.scanOn": {
@@ -427,6 +461,12 @@
           "maximum": 180000,
           "description": "Give up on a review after this long, in milliseconds.",
           "scope": "resource"
+        },
+        "lory.offlineFallback": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run built-in local pattern checks when offline or when the Lorikeet server is unreachable.",
+          "scope": "resource"
         }
       }
     },
@@ -434,7 +474,7 @@
       {
         "view": "lory.findingsView",
         "when": "!lory.signedIn",
-        "contents": "Lory needs a Lorikeet Security subscription to review code.\n[Sign In with SSO](command:lory.login)\n[Set Access Token](command:lory.setToken)\nNo subscription yet? [View plans](command:lory.subscribe)."
+        "contents": "Sign in to Lorikeet Security to review code.\n[Sign In with SSO](command:lory.login)\n[Set Access Token](command:lory.setToken)"
       },
       {
         "view": "lory.findingsView",

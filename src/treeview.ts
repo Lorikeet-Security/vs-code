@@ -293,16 +293,16 @@ export class LoryAccountTreeProvider implements vscode.TreeDataProvider<AccountI
           'Token Status',
           `Active (${masked})`,
           new vscode.ThemeIcon('key', new vscode.ThemeColor('testing.iconPassed')),
-          'Lory subscription token is securely configured.'
+          'Lory access token is securely configured.'
         )
       );
     } else {
       items.push(
         new AccountItem(
           'Token Status',
-          'Missing (Subscription Required)',
+          'Missing (Sign In Required)',
           new vscode.ThemeIcon('alert', new vscode.ThemeColor('problemsErrorIcon.foreground')),
-          'An active Lorikeet subscription and token are required for AI code reviews.'
+          'Sign in with Lorikeet SSO or set an access token to enable AI code reviews.'
         )
       );
     }
@@ -332,20 +332,20 @@ export class LoryAccountTreeProvider implements vscode.TreeDataProvider<AccountI
     );
 
     // 4. Plan & Tier
-    const tier = account?.tier ?? (token ? 'Not reported' : 'No active token');
+    const tier = account?.tier ?? (token ? 'Active' : 'No active token');
     items.push(
       new AccountItem(
         'Plan & Tier',
         tier,
         new vscode.ThemeIcon('verified'),
-        `Lorikeet Security Subscription Tier: ${tier}`
+        `Lorikeet Security Plan: ${tier}`
       )
     );
 
     // 5. Action Items
     items.push(
       new AccountActionItem(
-        'Sign In via Talon SSO',
+        'Sign In via Lorikeet SSO',
         'lory.login',
         new vscode.ThemeIcon('sign-in')
       ),
@@ -353,11 +353,6 @@ export class LoryAccountTreeProvider implements vscode.TreeDataProvider<AccountI
         'Set Access Token Manually',
         'lory.setToken',
         new vscode.ThemeIcon('key')
-      ),
-      new AccountActionItem(
-        'View Subscription Plans & Pricing',
-        'lory.subscribe',
-        new vscode.ThemeIcon('credit-card')
       ),
       new AccountActionItem(
         'Open Lorikeet Dashboard',

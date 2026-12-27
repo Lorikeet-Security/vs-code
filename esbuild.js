@@ -10,7 +10,7 @@ const options = {
   outfile: 'dist/extension.js',
   // The extension host is Node and supplies `vscode` at runtime, so neither is bundled.
   platform: 'node',
-  target: 'node18',
+  target: 'node22',
   format: 'cjs',
   external: ['vscode'],
   sourcemap: !minify,

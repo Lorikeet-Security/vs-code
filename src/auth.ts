@@ -32,7 +32,7 @@ export interface SSOLoginResult {
  * Executes the seamless in-IDE OAuth loopback flow.
  *
  * 1. Spawns an ephemeral HTTP listener on 127.0.0.1 (default port 54321 with fallback).
- * 2. Opens the browser to Lorikeet Talon OAuth authorize endpoint with PKCE + state.
+ * 2. Opens the browser to Lorikeet Security OAuth authorize endpoint with PKCE + state.
  * 3. Catches the callback redirect and validates `state`.
  * 4. Exchanges the auth code for a scoped access token (`lkmcp_...`) and a
  *    rotating refresh token, and only then answers the browser.
@@ -45,7 +45,7 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
   return vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Notification,
-      title: 'Lory Security: Sign In via Talon SSO',
+      title: 'Lory: Sign In via Lorikeet SSO',
       cancellable: true,
     },
     async (progress, cancellationToken) => {
@@ -171,13 +171,14 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
               return;
             }
 
-            let { userEmail, companyName, companyId } = tokens;
-            if (!userEmail || !companyName) {
+            let { userEmail, companyName, companyId, tier } = tokens;
+            if (!userEmail || !companyName || !tier) {
               const info = await fetchUserInfo(baseUrl, tokens.accessToken);
               if (info.ok) {
                 userEmail = userEmail ?? info.info.userEmail;
                 companyName = companyName ?? info.info.companyName;
                 companyId = companyId ?? info.info.companyId;
+                tier = tier ?? info.info.tier;
               }
             }
 
@@ -185,6 +186,7 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
               userEmail,
               companyName,
               companyId,
+              tier,
               authMethod: 'oauth',
               authenticatedAt: new Date().toISOString(),
             };
@@ -219,7 +221,7 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
         let actualPort = preferredPort;
 
         const startListener = (portToTry: number) => {
-          server!.listen(portToTry, '127.0.0.1', () => {
+          server!.listen(portToTry, '127.0.0.1', async () => {
             const addr = server!.address();
             if (typeof addr === 'object' && addr !== null) {
               actualPort = addr.port;
@@ -238,7 +240,29 @@ export async function loginSSO(options: SSOLoginOptions): Promise<SSOLoginResult
               `&scope=${encodeURIComponent(OAUTH_DEFAULT_SCOPE)}`;
 
             progress.report({ message: 'Opening browser to authorize with Lorikeet Security...' });
-            void vscode.env.openExternal(vscode.Uri.parse(authUrl));
+            let opened = false;
+            try {
+              opened = await vscode.env.openExternal(vscode.Uri.parse(authUrl));
+            } catch {
+              opened = false;
+            }
+            if (!opened) {
+              log?.warn('Failed to open external browser for SSO login.');
+              finish({
+                success: false,
+                error: 'Could not open the browser for sign-in.',
+              });
+              void vscode.window
+                .showWarningMessage(
+                  'Lory could not open your browser to sign in. Copy the sign-in URL or use an access token instead.',
+                  'Copy Sign-In URL'
+                )
+                .then((choice) => {
+                  if (choice === 'Copy Sign-In URL') {
+                    void vscode.env.clipboard.writeText(authUrl);
+                  }
+                });
+            }
           });
         };
 

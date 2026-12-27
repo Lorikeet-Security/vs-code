@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { generatePKCE, generateRandomHex, renderAuthHtml } from './pkce.ts';
+import { generatePKCE, generateRandomHex, parseTokenResponse, renderAuthHtml } from './pkce.ts';
+import { ACCESS_TOKEN_PATTERN } from './types.ts';
 
 test('generatePKCE produces valid base64url verifier and challenge', () => {
   const pkce1 = generatePKCE();
@@ -35,4 +36,21 @@ test('renderAuthHtml returns branded html for success and failure', () => {
   const failureHtml = renderAuthHtml(false, 'Login failed: invalid state');
   assert.ok(failureHtml.includes('Authentication Failed'));
   assert.ok(failureHtml.includes('Login failed: invalid state'));
+});
+
+test('renderAuthHtml uses Lorikeet Security Connected badge (#19)', () => {
+  const html = renderAuthHtml(true, 'OK');
+  assert.ok(html.includes('Lorikeet Security Connected'));
+  assert.ok(!html.includes('Lorikeet Talon Connected'));
+});
+
+test('parseTokenResponse extracts plan/tier and validates against ACCESS_TOKEN_PATTERN (#23, #28)', () => {
+  assert.ok(ACCESS_TOKEN_PATTERN.test('lkmcp_abcd1234'));
+  assert.ok(!ACCESS_TOKEN_PATTERN.test('invalid_token'));
+  const parsed = parseTokenResponse({
+    access_token: 'lkmcp_abcd1234',
+    plan: 'Pro',
+    user_email: 'u@example.com',
+  });
+  assert.equal(parsed?.tier, 'Pro');
 });

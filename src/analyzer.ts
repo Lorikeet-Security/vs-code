@@ -6,6 +6,7 @@ import { isExcluded, passesFilter, readConfig, scanBlocker, type LoryConfig } fr
 import { anchor, isSuppressed, toDiagnostic, type AnchoredFinding } from './diagnostics.ts';
 import type { ConsentGate } from './consent.ts';
 import { locateSnapshot, shiftSpanAll, sliceLines, type LineChange } from './lines.ts';
+import { scanOffline } from './offline.ts';
 import type { TokenStore } from './token.ts';
 import { SEVERITY_RANK, type Finding, type ReviewRequest } from './types.ts';
 
@@ -139,24 +140,24 @@ export class Analyzer implements vscode.Disposable {
     }
 
     if (!this.tokens.current()) {
+      if (config.offlineFallback) {
+        this.runOfflineFallback(document, range, config);
+      }
       this.publishState({
         status: 'needs-token',
-        message: 'Lory requires an active Lorikeet Security subscription and access token.',
-        counts: {},
+        message: 'Lory requires a Lorikeet Security access token.',
+        counts: this.countsFor(document),
       });
       if (explicit) {
         const choice = await vscode.window.showInformationMessage(
-          'Lory requires an active Lorikeet Security access token to review code.',
+          'Lory requires a Lorikeet Security access token to review code.',
           'Sign In with SSO',
-          'Set Access Token',
-          'Get Token / Subscribe'
+          'Set Access Token'
         );
         if (choice === 'Sign In with SSO') {
           await vscode.commands.executeCommand('lory.login');
         } else if (choice === 'Set Access Token') {
           await this.tokens.prompt();
-        } else if (choice === 'Get Token / Subscribe') {
-          await vscode.env.openExternal(vscode.Uri.parse(`${config.baseUrl}/pricing`));
         }
       }
       return;
@@ -179,7 +180,7 @@ export class Analyzer implements vscode.Disposable {
     // The same bytes always produce the same review, so re-sending them costs a
     // request and returns what is already on screen. An explicit scan overrides
     // this: asking again is how a developer retries a failed or stale review.
-    if (!explicit && this.reviewed.get(id) === hash) {
+    if (!explicit && !range && this.reviewed.get(id) === hash) {
       return;
     }
 
@@ -192,6 +193,16 @@ export class Analyzer implements vscode.Disposable {
     // to lines that no longer hold the reviewed code.
     const version = document.version;
     const previous = this.raw.get(id);
+    const mergeSelectionFindings = (incoming: Finding[]): Finding[] => {
+      if (!range) {
+        return incoming;
+      }
+      const rangeStart = range.start.line + 1;
+      const rangeEnd = range.end.line + 1;
+      const kept = (previous ?? []).filter((f) => f.line < rangeStart || f.line > rangeEnd);
+      const inRange = incoming.filter((f) => f.line >= rangeStart && f.line <= rangeEnd);
+      return [...kept, ...inRange];
+    };
     const collected: Finding[] = [];
     let streamedAny = false;
     const payload: ReviewRequest = {
@@ -218,7 +229,7 @@ export class Analyzer implements vscode.Disposable {
               collected.push(finding);
               if (document.version === version && !controller.signal.aborted) {
                 streamedAny = true;
-                this.render(document, collected, config);
+                this.render(document, mergeSelectionFindings(collected), config);
               }
             }
           : undefined
@@ -235,10 +246,12 @@ export class Analyzer implements vscode.Disposable {
       for (const finding of result.findings) {
         this.snapshot(finding, text, startLine);
       }
-      this.reviewed.set(id, hash);
+      if (!range) {
+        this.reviewed.set(id, hash);
+      }
       this.errors.delete(id);
       this.failedFiles.delete(id);
-      this.render(document, result.findings, config);
+      this.render(document, mergeSelectionFindings(result.findings), config);
       this.log.info(
         `${result.findings.length} finding(s) in ${payload.filename}. ${result.summary}` +
           (result.meta?.tier ? ` [${result.meta.tier} tier]` : '')
@@ -260,6 +273,22 @@ export class Analyzer implements vscode.Disposable {
       }
       const message = err instanceof Error ? err.message : String(err);
       this.log.error(`Review failed: ${message}`);
+
+      if (
+        config.offlineFallback &&
+        err instanceof LoryError &&
+        (err.kind === 'transport' || err.kind === 'server') &&
+        document.version === version
+      ) {
+        const offlineCount = this.runOfflineFallback(document, range, config);
+        this.errors.delete(id);
+        this.failedFiles.delete(id);
+        this.log.warn(
+          `Server unreachable; ran offline fallback rules (${offlineCount} finding(s) in ${payload.filename}).`
+        );
+        return;
+      }
+
       this.errors.set(id, message);
       this.warn(err, explicit);
     } finally {
@@ -268,6 +297,25 @@ export class Analyzer implements vscode.Disposable {
       }
       this.refreshState(this.activeDocument());
     }
+  }
+
+  /** Run zero-dependency offline rules locally and render any matches. */
+  private runOfflineFallback(
+    document: vscode.TextDocument,
+    range: vscode.Range | undefined,
+    config: LoryConfig
+  ): number {
+    const text = range ? document.getText(range) : document.getText();
+    if (text.trim() === '') {
+      return 0;
+    }
+    const startLine = range ? range.start.line + 1 : 1;
+    const findings = scanOffline(text, { language: document.languageId, startLine });
+    for (const finding of findings) {
+      this.snapshot(finding, text, startLine);
+    }
+    this.render(document, findings, config);
+    return findings.length;
   }
 
   /** Remember the reviewed lines behind a finding. */
@@ -447,7 +495,7 @@ export class Analyzer implements vscode.Disposable {
       this.publishState({
         status: 'needs-token',
         message: 'Lory requires an active Lorikeet Security subscription and access token.',
-        counts: {},
+        counts: document ? this.countsFor(document) : {},
       });
       return;
     }

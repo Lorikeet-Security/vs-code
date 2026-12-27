@@ -933,6 +933,22 @@ test('config: readConfig clamps numeric settings and merges PolicyStore', async 
   policyStore.dispose();
 });
 
+test('config: readConfig rejects insecure remote http:// baseUrl and allows localhost/127.0.0.1 (#21)', () => {
+  state.configValues = { baseUrl: 'http://remote.example.com/api' };
+  const cfgRemote = readConfig();
+  assert.equal(cfgRemote.baseUrl, 'https://lorikeetsecurity.com');
+  assert.ok(state.messages.some((m) => m.level === 'warn' && m.msg.includes('https://')));
+
+  state.configValues = { baseUrl: 'http://localhost:8080/' };
+  assert.equal(readConfig().baseUrl, 'http://localhost:8080');
+
+  state.configValues = { baseUrl: 'http://127.0.0.1:5000/' };
+  assert.equal(readConfig().baseUrl, 'http://127.0.0.1:5000');
+
+  state.configValues = { baseUrl: 'https://selfhosted.example.com/' };
+  assert.equal(readConfig().baseUrl, 'https://selfhosted.example.com');
+});
+
 test('config: readConfig handles NaN numeric values cleanly via clamp', () => {
   state.configValues['debounceMs'] = Number.NaN;
   const cfg = readConfig();
@@ -1415,9 +1431,8 @@ test('workspace: WorkspaceScanner handles disabled, missing token, no files, and
   state.configValues['enable'] = true;
 
   // Missing token
-  state.infoQueue.push('Subscribe / Pricing');
+  state.infoQueue.push(undefined);
   assert.equal(await scanner.scanWorkspace(), null);
-  assert.ok(state.externalUrls.some((u) => u.includes('/pricing')));
 
   // Token + consent + empty workspace
   await tokens.setToken('lkmcp_ws_token_123456');
@@ -1588,12 +1603,12 @@ test('extension: activate registers all 19 commands, 3 tree views, providers, an
     'lory.setToken',
     'lory.clearToken',
     'lory.openDashboard',
-    'lory.subscribe',
   ];
 
   for (const cmd of expectedCommands) {
     assert.ok(state.commands.has(cmd), `Expected command ${cmd} to be registered`);
   }
+  assert.ok(!state.commands.has('lory.subscribe'), 'lory.subscribe should be removed');
   assert.ok(state.treeProviders.has('lory.findingsView'));
   assert.ok(state.treeProviders.has('lory.assetsView'));
   assert.ok(state.treeProviders.has('lory.accountView'));
@@ -1609,9 +1624,7 @@ test('extension: activate registers all 19 commands, 3 tree views, providers, an
   assert.equal(state.configValues['scanOn'], 'save');
   await vscodeApi.commands.executeCommand('lory.resetConsent');
   await vscodeApi.commands.executeCommand('lory.openDashboard');
-  await vscodeApi.commands.executeCommand('lory.subscribe');
   assert.ok(state.externalUrls.some((u) => u.includes('/talon/dashboard/mcp')));
-  assert.ok(state.externalUrls.some((u) => u.includes('/pricing')));
 
   state.inputQueue.push('lkmcp_cmd_token_123456');
   await vscodeApi.commands.executeCommand('lory.setToken');
@@ -1902,11 +1915,15 @@ test('actions, diff, treeview: remaining branches (no-fix, vue/yaml comments, Ke
   await tokens.setToken('lkmcp_no_account_info_token');
   const accountTree = new LoryAccountTreeProvider(tokens);
   const items = await accountTree.getChildren();
-  // No invented account details (#15): unknown is said plainly.
+  // No invented account details (#15, #23): unknown is said plainly, plan falls back to Active.
   assert.equal(items[1]?.description, 'Unknown (run Lory: Refresh)');
   assert.equal(items[2]?.description, 'Unknown (run Lory: Refresh)');
-  assert.equal(items[3]?.description, 'Not reported');
+  assert.equal(items[3]?.description, 'Active');
   accountTree.refresh();
+
+  await tokens.setToken('lkmcp_with_plan_token_1234', { userEmail: 'a@b.com', tier: 'Enterprise' });
+  const itemsWithPlan = await accountTree.getChildren();
+  assert.equal(itemsWithPlan[3]?.description, 'Enterprise');
 
   const a1 = new AssetTreeItem(vscodeApi.Uri.file('/repo/clean.ts'), 0);
   const a2 = new AssetTreeItem(vscodeApi.Uri.file('/repo/vuln.ts'), 2);

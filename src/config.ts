@@ -12,6 +12,52 @@ import {
   isSeverity,
 } from './types.ts';
 
+/** Default Lorikeet Security platform URL. */
+export const DEFAULT_BASE_URL = 'https://lorikeetsecurity.com';
+
+let lastWarnedBaseUrl: string | undefined;
+
+/**
+ * Validate `lory.baseUrl` so only `https://` URLs (or `http://localhost` /
+ * `http://127.0.0.1` for local development) are accepted.
+ */
+export function validateBaseUrl(
+  raw: string
+): { ok: true; url: string } | { ok: false; url: string; message: string } {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return {
+      ok: false,
+      url: DEFAULT_BASE_URL,
+      message: `lory.baseUrl is empty; falling back to ${DEFAULT_BASE_URL}.`,
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      url: DEFAULT_BASE_URL,
+      message: `Invalid lory.baseUrl "${trimmed}"; falling back to ${DEFAULT_BASE_URL}.`,
+    };
+  }
+  if (parsed.protocol === 'https:') {
+    return { ok: true, url: trimmed };
+  }
+  if (
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]')
+  ) {
+    return { ok: true, url: trimmed };
+  }
+  return {
+    ok: false,
+    url: DEFAULT_BASE_URL,
+    message: `Insecure or unsupported lory.baseUrl "${trimmed}". Only https:// URLs (or http://localhost / http://127.0.0.1 for local development) are allowed; falling back to ${DEFAULT_BASE_URL}.`,
+  };
+}
+
 /** The review endpoint refuses payloads over this many UTF-8 bytes (MAX_CODE_BYTES). */
 export const MAX_REVIEW_BYTES = 65536;
 
@@ -29,6 +75,7 @@ export interface LoryConfig {
   maxFileLines: number;
   stream: boolean;
   timeoutMs: number;
+  offlineFallback: boolean;
 }
 
 let activePolicyStore: PolicyStore | undefined;
@@ -61,9 +108,21 @@ export function readConfig(scope?: vscode.Uri, policyStore?: PolicyStore): LoryC
 
   const languages = jsonCfg.languages ?? c.get<string[]>('languages', []);
 
+  const rawBaseUrl = c.get<string>('baseUrl', DEFAULT_BASE_URL);
+  const validatedUrl = validateBaseUrl(rawBaseUrl);
+  if (!validatedUrl.ok) {
+    const warnKey = rawBaseUrl.trim();
+    if (lastWarnedBaseUrl !== warnKey) {
+      lastWarnedBaseUrl = warnKey;
+      void vscode.window.showWarningMessage(validatedUrl.message);
+    }
+  } else {
+    lastWarnedBaseUrl = undefined;
+  }
+
   return {
     enable: c.get<boolean>('enable', true),
-    baseUrl: c.get<string>('baseUrl', 'https://lorikeetsecurity.com').replace(/\/+$/, ''),
+    baseUrl: validatedUrl.url,
     scanOn: readTrigger(c.get<string>('scanOn', 'type')),
     debounceMs: clamp(c.get<number>('debounceMs', 1500), 400, 15000),
     minimumSeverity: isSeverity(rawSeverity) ? rawSeverity : 'low',
@@ -75,6 +134,7 @@ export function readConfig(scope?: vscode.Uri, policyStore?: PolicyStore): LoryC
     maxFileLines: clamp(c.get<number>('maxFileLines', 1500), 50, 1600),
     stream: c.get<boolean>('stream', true),
     timeoutMs: clamp(c.get<number>('timeoutMs', 60000), 5000, 180000),
+    offlineFallback: c.get<boolean>('offlineFallback', true),
   };
 }
 

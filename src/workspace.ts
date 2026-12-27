@@ -5,15 +5,17 @@ import type { TokenStore } from './token.ts';
 import type { Analyzer } from './analyzer.ts';
 import { MAX_REVIEW_BYTES, isExcluded, readConfig, scanBlocker } from './config.ts';
 import { describeOutcome, isBinaryPath, type ScanOutcome, type StopReason } from './scanReport.ts';
-import type { Severity, WorkspaceScanSummary } from './types.ts';
+import type { ReviewResult, Severity, WorkspaceScanSummary } from './types.ts';
 
 export interface WorkspaceScanOptions {
   concurrency?: number;
 }
 
 /** Directories never worth sending, whatever the settings say. */
-const ALWAYS_EXCLUDED = '**/{node_modules,.git,vendor,dist,build,out}/**';
+const ALWAYS_EXCLUDED = '**/{node_modules,.git}/**';
 const MAX_FILES = 2000;
+/** Per-request retries on HTTP 429 before counting against the batch limit. */
+const MAX_RATE_LIMIT_RETRIES = 2;
 /** Fallback pause after a 429 without Retry-After. */
 const DEFAULT_BACKOFF_SEC = 30;
 /** Longest the scan will wait out a rate limit before giving up. */
@@ -127,22 +129,18 @@ export class WorkspaceScanner {
     options: WorkspaceScanOptions | undefined,
     discover: (token: vscode.CancellationToken) => Thenable<vscode.Uri[]>
   ): Promise<WorkspaceScanSummary | null> {
-    const baseConfig = readConfig();
     const concurrency = Math.max(1, Math.min(options?.concurrency ?? 4, 8));
 
     if (!this.tokens.current()) {
       const choice = await vscode.window.showInformationMessage(
-        'Lory requires an active Lorikeet Security access token to scan files.',
+        'Lory requires a Lorikeet Security access token to scan files.',
         'Sign In with SSO',
-        'Set Access Token',
-        'Subscribe / Pricing'
+        'Set Access Token'
       );
       if (choice === 'Sign In with SSO') {
         void vscode.commands.executeCommand('lory.login');
       } else if (choice === 'Set Access Token') {
         await this.tokens.prompt();
-      } else if (choice === 'Subscribe / Pricing') {
-        await vscode.env.openExternal(vscode.Uri.parse(`${baseConfig.baseUrl}/pricing`));
       }
       return null;
     }
@@ -176,6 +174,12 @@ export class WorkspaceScanner {
         const discovered = await discover(cancellationToken);
         if (cancellationToken.isCancellationRequested) {
           return null;
+        }
+        if (discovered.length >= MAX_FILES) {
+          this.log.warn(`Workspace file discovery reached the ${MAX_FILES}-file limit; some files may not be scanned.`);
+          void vscode.window.showWarningMessage(
+            `Lory workspace scan was capped at ${MAX_FILES} files. Use .loryignore or lory.exclude to narrow the scan.`
+          );
         }
 
         const outcome: ScanOutcome = {
@@ -272,16 +276,46 @@ export class WorkspaceScanner {
             const controller = new AbortController();
             inflight.add(controller);
             try {
-              const result = await this.client.review(
-                {
-                  code: document.getText(),
-                  language: document.languageId,
-                  filename: uri.path.split('/').pop() || 'file',
-                  start_line: 1,
-                  stream: false,
-                },
-                controller.signal
-              );
+              let result: ReviewResult;
+              for (let attempt = 0; ; attempt++) {
+                try {
+                  result = await this.client.review(
+                    {
+                      code: document.getText(),
+                      language: document.languageId,
+                      filename: uri.path.split('/').pop() || 'file',
+                      start_line: 1,
+                      stream: false,
+                    },
+                    controller.signal
+                  );
+                  break;
+                } catch (err) {
+                  if (
+                    err instanceof LoryError &&
+                    err.kind === 'rate-limit' &&
+                    attempt < MAX_RATE_LIMIT_RETRIES &&
+                    stop === undefined &&
+                    !cancellationToken.isCancellationRequested
+                  ) {
+                    const backoffSec =
+                      err.retryAfterSec !== undefined
+                        ? Math.max(0, Math.min(err.retryAfterSec, MAX_BACKOFF_SEC))
+                        : Math.min(DEFAULT_BACKOFF_SEC * 2 ** attempt, MAX_BACKOFF_SEC);
+                    this.log.info(
+                      `Rate limited on ${rel}; retrying in ${backoffSec}s (attempt ${attempt + 1}/${MAX_RATE_LIMIT_RETRIES}).`
+                    );
+                    pausedUntil = Math.max(pausedUntil, Date.now() + backoffSec * 1000);
+                    progress.report({ message: `Rate limited; retrying in ${backoffSec}s...` });
+                    await sleep(backoffSec * 1000, cancellationToken, controller.signal);
+                    if (stop !== undefined || cancellationToken.isCancellationRequested) {
+                      throw new LoryError('Cancelled', 'cancelled');
+                    }
+                    continue;
+                  }
+                  throw err;
+                }
+              }
               if (stop !== undefined) {
                 break;
               }
@@ -388,13 +422,18 @@ function dedupe(uris: vscode.Uri[]): vscode.Uri[] {
   });
 }
 
-function sleep(ms: number, token: vscode.CancellationToken): Promise<void> {
+function sleep(ms: number, token: vscode.CancellationToken, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || token.isCancellationRequested || signal?.aborted) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
     const timer = setTimeout(done, ms);
     const sub = token.onCancellationRequested(done);
+    signal?.addEventListener('abort', done, { once: true });
     function done(): void {
       clearTimeout(timer);
       sub.dispose();
+      signal?.removeEventListener('abort', done);
       resolve();
     }
   });

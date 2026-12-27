@@ -12,6 +12,8 @@ import { WorkspaceScanner } from './workspace.ts';
 import { loginSSO } from './auth.ts';
 import { fetchUserInfo, refreshOAuthToken } from './pkce.ts';
 import { ExplainPanel } from './explain.ts';
+import { registerChatParticipant } from './chat.ts';
+import { buildSarif } from './sarif.ts';
 import {
   LoryDiffProvider,
   FIX_SCHEME,
@@ -89,7 +91,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     } else if (action === 'falsePositive') {
       await reportFalsePositive(document, finding, tracker, log);
     }
-  });
+  }, log);
 
   context.subscriptions.push(
     analyzer,
@@ -378,8 +380,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await vscode.env.openExternal(vscode.Uri.parse(`${readConfig().baseUrl}/talon/dashboard/mcp`));
     }),
 
-    vscode.commands.registerCommand('lory.subscribe', async () => {
-      await vscode.env.openExternal(vscode.Uri.parse(`${readConfig().baseUrl}/pricing`));
+    vscode.commands.registerCommand('lory.exportSarif', async () => {
+      const allFindings = analyzer.getAllFindings();
+      const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
+      const defaultUri = folder ? vscode.Uri.joinPath(folder, 'lory-report.sarif') : undefined;
+      const saveUri = await vscode.window.showSaveDialog({
+        ...(defaultUri ? { defaultUri } : {}),
+        filters: { 'SARIF Report': ['sarif', 'json'] },
+        saveLabel: 'Export SARIF Report',
+      });
+      if (!saveUri) {
+        return;
+      }
+      const sarif = buildSarif(allFindings, { version: version(context) });
+      await vscode.workspace.fs.writeFile(saveUri, Buffer.from(JSON.stringify(sarif, null, 2), 'utf8'));
+      const total = analyzer.totalFindings();
+      void vscode.window.showInformationMessage(
+        `Exported ${total} Lory finding${total === 1 ? '' : 's'} to ${saveUri.fsPath}.`
+      );
     })
   );
 
@@ -396,6 +414,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       LoryCodeActionProvider.metadata
     )
   );
+
+  const chatParticipant = registerChatParticipant(analyzer, log);
+  if (chatParticipant) {
+    context.subscriptions.push(chatParticipant);
+  }
 
   updateContext(vscode.window.activeTextEditor?.document, tokens);
   analyzer.refreshState(vscode.window.activeTextEditor?.document);
